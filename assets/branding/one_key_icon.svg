@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">One Key app icon</title>
+  <desc id="desc">A metallic gold key inside a shield on an obsidian background.</desc>
+  <defs>
+    <linearGradient id="gold" x1="100" y1="72" x2="412" y2="448" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFF0B8"/>
+      <stop offset=".25" stop-color="#D4AF37"/>
+      <stop offset=".52" stop-color="#F3E5AB"/>
+      <stop offset=".76" stop-color="#B88B22"/>
+      <stop offset="1" stop-color="#E8C75A"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0" cy="0" r="1" gradientTransform="matrix(0 290 -290 0 256 212)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#D4AF37" stop-opacity=".15"/>
+      <stop offset="1" stop-color="#D4AF37" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="#0B0C10"/>
+  <rect width="512" height="512" rx="112" fill="url(#glow)"/>
+  <path d="M256 57 399 112v119c0 94-55 170-143 224-88-54-143-130-143-224V112L256 57Z" fill="#14161D" stroke="url(#gold)" stroke-width="10" stroke-linejoin="round"/>
+  <path d="M256 83 375 129v101c0 76-42 139-119 189-77-50-119-113-119-189V129l119-46Z" fill="none" stroke="#D4AF37" stroke-opacity=".28" stroke-width="2"/>
+  <circle cx="226" cy="230" r="52" fill="none" stroke="url(#gold)" stroke-width="20"/>
+  <path d="M273 230h111v24h-28v27h-27v-27h-56" fill="none" stroke="url(#gold)" stroke-width="20" stroke-linecap="square" stroke-linejoin="miter"/>
+  <path d="M226 209v42" stroke="#F3E5AB" stroke-opacity=".72" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="226" cy="230" r="7" fill="#F3E5AB"/>
+</svg>

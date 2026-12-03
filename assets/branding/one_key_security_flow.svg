@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 940" role="img" aria-labelledby="title desc">
+  <title id="title">One Key product and security flow</title>
+  <desc id="desc">Three dark-and-gold app screens show sign-in and recovery setup, a vault dashboard, and authentication before revealing a credential. A lower flow shows client-side encryption before Firebase sync.</desc>
+  <defs>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#F3E5AB"/><stop offset=".48" stop-color="#D4AF37"/><stop offset="1" stop-color="#A77C18"/></linearGradient>
+    <linearGradient id="button" x1="0" y1="0" x2="1" y2="0"><stop stop-color="#E5C45B"/><stop offset="1" stop-color="#B88B22"/></linearGradient>
+    <filter id="shadow" x="-.2" y="-.2" width="1.4" height="1.5"><feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#000" flood-opacity=".42"/></filter>
+    <style>
+      .label{font:600 18px Inter,Avenir Next,Arial,sans-serif;letter-spacing:3px;fill:#D4AF37}
+      .title{font:600 34px Inter,Avenir Next,Arial,sans-serif;fill:#F3E5AB}
+      .body{font:400 18px Inter,Avenir Next,Arial,sans-serif;fill:#AEB0B8}
+      .small{font:400 14px Inter,Avenir Next,Arial,sans-serif;fill:#898D97}
+      .screen{fill:#101116;stroke:#36343A;stroke-width:2}
+      .surface{fill:#191B22;stroke:#292B33;stroke-width:1.5}
+    </style>
+  </defs>
+  <rect width="1600" height="940" rx="36" fill="#0B0C10"/>
+  <circle cx="230" cy="80" r="370" fill="#D4AF37" opacity=".035"/>
+  <text x="74" y="76" class="label">ONE KEY / PRODUCT + SECURITY MAP</text>
+  <text x="74" y="128" class="title" font-size="42">A calm vault, with deliberate gates.</text>
+  <text x="74" y="163" class="body">Obsidian surfaces · metallic gold signals · private by design</text>
+
+  <!-- Stage 1 -->
+  <g filter="url(#shadow)">
+    <rect x="70" y="208" width="438" height="502" rx="26" class="screen"/>
+    <rect x="88" y="226" width="402" height="466" rx="19" fill="#0B0C10"/>
+  </g>
+  <text x="108" y="267" class="label">01 / FIRST DEVICE</text>
+  <path d="M289 303 330 319v35c0 24-15 41-41 52-16-11-27-28-27-52v-35l27-16Z" fill="#17181D" stroke="url(#gold)" stroke-width="3"/>
+  <circle cx="288" cy="340" r="10" fill="none" stroke="#F3E5AB" stroke-width="3"/>
+  <path d="M298 340h18v5h-5v5h-5v-5h-8" fill="none" stroke="#D4AF37" stroke-width="3"/>
+  <text x="289" y="432" text-anchor="middle" class="title">Your vault, your key.</text>
+  <text x="289" y="462" text-anchor="middle" class="small">Sign in to sync an encrypted backup</text>
+  <rect x="131" y="493" width="316" height="54" rx="13" fill="url(#button)"/>
+  <text x="289" y="527" text-anchor="middle" font-family="Inter,Arial,sans-serif" font-size="17" font-weight="600" fill="#17140C">Continue with Google</text>
+  <rect x="131" y="562" width="316" height="54" rx="13" class="surface"/>
+  <text x="289" y="596" text-anchor="middle" class="body" fill="#F3E5AB">Create recovery key</text>
+  <text x="289" y="651" text-anchor="middle" class="small">Keep the recovery key somewhere safe.</text>
+
+  <!-- Arrow -->
+  <path d="M526 455h50" stroke="#D4AF37" stroke-width="2"/><path d="m566 446 10 9-10 9" fill="none" stroke="#D4AF37" stroke-width="2"/>
+
+  <!-- Stage 2 -->
+  <g filter="url(#shadow)">
+    <rect x="590" y="208" width="438" height="502" rx="26" class="screen"/>
+    <rect x="608" y="226" width="402" height="466" rx="19" fill="#0B0C10"/>
+  </g>
+  <text x="628" y="267" class="label">02 / EVERYDAY USE</text>
+  <text x="628" y="316" class="title" font-size="29">Good evening</text>
+  <text x="628" y="343" class="small">Your private vault</text>
+  <rect x="628" y="365" width="362" height="48" rx="12" class="surface"/>
+  <circle cx="652" cy="389" r="8" fill="none" stroke="#898D97" stroke-width="2"/><path d="m658 395 7 7" stroke="#898D97" stroke-width="2"/>
+  <text x="675" y="395" class="small">Search your vault</text>
+  <text x="628" y="448" class="label" font-size="13">RECENT ITEMS</text>
+  <rect x="628" y="464" width="362" height="66" rx="12" class="surface"/>
+  <circle cx="657" cy="497" r="15" fill="#29251A"/><path d="M652 497h10m-5-5v10" stroke="#D4AF37" stroke-width="2"/>
+  <text x="686" y="493" class="body" fill="#F3E5AB">Bank account</text><text x="686" y="514" class="small">Credential · locked</text>
+  <rect x="628" y="540" width="362" height="66" rx="12" class="surface"/>
+  <circle cx="657" cy="573" r="15" fill="#1E2425"/><path d="M650 574h14m-11-4 4-5 4 5m-8 6 4 5 4-5" fill="none" stroke="#8DB6A5" stroke-width="1.7"/>
+  <text x="686" y="569" class="body" fill="#F3E5AB">Home address</text><text x="686" y="590" class="small">Personal info · ready</text>
+  <rect x="628" y="621" width="362" height="48" rx="12" fill="#1B1A16" stroke="#5A4920"/>
+  <circle cx="650" cy="645" r="7" fill="#D4AF37"/><text x="668" y="650" class="small" fill="#D8C98C">Encrypted backup synced</text>
+
+  <!-- Arrow -->
+  <path d="M1046 455h50" stroke="#D4AF37" stroke-width="2"/><path d="m1086 446 10 9-10 9" fill="none" stroke="#D4AF37" stroke-width="2"/>
+
+  <!-- Stage 3 -->
+  <g filter="url(#shadow)">
+    <rect x="1110" y="208" width="420" height="502" rx="26" class="screen"/>
+    <rect x="1128" y="226" width="384" height="466" rx="19" fill="#0B0C10"/>
+  </g>
+  <text x="1148" y="267" class="label">03 / CREDENTIAL GATE</text>
+  <path d="M1148 300h28" stroke="#898D97" stroke-width="2"/><path d="m1155 293-7 7 7 7" fill="none" stroke="#898D97" stroke-width="2"/>
+  <text x="1148" y="349" class="title" font-size="27">Bank account</text>
+  <text x="1148" y="389" class="small">USERNAME</text>
+  <rect x="1148" y="401" width="344" height="48" rx="10" class="surface"/>
+  <text x="1166" y="431" class="body" fill="#F3E5AB">••••••••••</text><text x="1148" y="478" class="small">PASSWORD</text>
+  <rect x="1148" y="490" width="344" height="48" rx="10" class="surface"/>
+  <text x="1166" y="520" class="body" fill="#F3E5AB">••••••••••••</text>
+  <rect x="1148" y="560" width="344" height="62" rx="13" fill="#211D12" stroke="#705919"/>
+  <circle cx="1183" cy="591" r="15" fill="none" stroke="#D4AF37" stroke-width="2"/><path d="M1178 591v-4a5 5 0 0 1 10 0v4m-12 0h14v10h-14z" fill="none" stroke="#D4AF37" stroke-width="2"/>
+  <text x="1210" y="587" class="body" fill="#F3E5AB">Authenticate to reveal</text><text x="1210" y="608" class="small">Biometric or device credential</text>
+  <text x="1148" y="652" class="small">Non-credential fields stay one-tap.</text>
+
+  <!-- Security flow -->
+  <rect x="70" y="750" width="1460" height="128" rx="22" fill="#14161D" stroke="#2C2C31"/>
+  <text x="102" y="793" class="label">ON DEVICE</text>
+  <text x="102" y="832" class="body" fill="#F3E5AB">Random vault key</text>
+  <path d="M335 814h115" stroke="#D4AF37" stroke-width="2"/><path d="m440 805 10 9-10 9" fill="none" stroke="#D4AF37" stroke-width="2"/>
+  <text x="486" y="793" class="label">ENCRYPT LOCALLY</text>
+  <text x="486" y="832" class="body" fill="#F3E5AB">AES-256-GCM · unique nonce per record</text>
+  <path d="M850 814h120" stroke="#D4AF37" stroke-width="2"/><path d="m960 805 10 9-10 9" fill="none" stroke="#D4AF37" stroke-width="2"/>
+  <text x="1006" y="793" class="label">FIREBASE RTDB</text>
+  <text x="1006" y="832" class="body" fill="#F3E5AB">Ciphertext only · scoped to the signed-in UID</text>
+  <text x="102" y="858" class="small">Google sign-in proves account ownership; the separate recovery secret unlocks the vault on a new device.</text>
+</svg>

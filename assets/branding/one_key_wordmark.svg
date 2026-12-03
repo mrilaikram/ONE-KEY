@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 320" role="img" aria-labelledby="title desc">
+  <title id="title">One Key wordmark</title>
+  <desc id="desc">The One Key name alongside the gold shield-and-key emblem.</desc>
+  <defs>
+    <linearGradient id="gold" x1="80" y1="22" x2="344" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFF0B8"/><stop offset=".27" stop-color="#D4AF37"/>
+      <stop offset=".54" stop-color="#F3E5AB"/><stop offset=".78" stop-color="#B88B22"/><stop offset="1" stop-color="#E8C75A"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(20 16) scale(.56)">
+    <rect width="512" height="512" rx="112" fill="#0B0C10"/>
+    <path d="M256 57 399 112v119c0 94-55 170-143 224-88-54-143-130-143-224V112L256 57Z" fill="#14161D" stroke="url(#gold)" stroke-width="10" stroke-linejoin="round"/>
+    <path d="M256 83 375 129v101c0 76-42 139-119 189-77-50-119-113-119-189V129l119-46Z" fill="none" stroke="#D4AF37" stroke-opacity=".28" stroke-width="2"/>
+    <circle cx="226" cy="230" r="52" fill="none" stroke="url(#gold)" stroke-width="20"/>
+    <path d="M273 230h111v24h-28v27h-27v-27h-56" fill="none" stroke="url(#gold)" stroke-width="20" stroke-linecap="square" stroke-linejoin="miter"/>
+  </g>
+  <text x="350" y="157" fill="#F3E5AB" font-family="Inter, Avenir Next, Arial, sans-serif" font-size="94" font-weight="650" letter-spacing="8">ONE KEY</text>
+  <path d="M356 194h530" stroke="#D4AF37" stroke-width="2" stroke-opacity=".78"/>
+  <text x="360" y="239" fill="#AEB0B8" font-family="Inter, Avenir Next, Arial, sans-serif" font-size="25" font-weight="400" letter-spacing="4">YOUR PRIVATE VAULT</text>
+</svg>

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">One Key adaptive icon foreground</title>
+  <desc id="desc">Transparent adaptive-icon foreground with a gold shield and key centered in the Android safe area.</desc>
+  <defs>
+    <linearGradient id="gold" x1="100" y1="72" x2="412" y2="448" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFF0B8"/><stop offset=".25" stop-color="#D4AF37"/>
+      <stop offset=".52" stop-color="#F3E5AB"/><stop offset=".76" stop-color="#B88B22"/><stop offset="1" stop-color="#E8C75A"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(57 57) scale(.78)">
+    <path d="M256 57 399 112v119c0 94-55 170-143 224-88-54-143-130-143-224V112L256 57Z" fill="#14161D" fill-opacity=".82" stroke="url(#gold)" stroke-width="12" stroke-linejoin="round"/>
+    <path d="M256 83 375 129v101c0 76-42 139-119 189-77-50-119-113-119-189V129l119-46Z" fill="none" stroke="#D4AF37" stroke-opacity=".34" stroke-width="3"/>
+    <circle cx="226" cy="230" r="52" fill="none" stroke="url(#gold)" stroke-width="20"/>
+    <path d="M273 230h111v24h-28v27h-27v-27h-56" fill="none" stroke="url(#gold)" stroke-width="20" stroke-linecap="square" stroke-linejoin="miter"/>
+    <path d="M226 209v42" stroke="#F3E5AB" stroke-opacity=".72" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="226" cy="230" r="9" fill="#F3E5AB"/>
+  </g>
+</svg>
