@@ -11,6 +11,8 @@ enum VaultFieldType {
   postalCode,
   nic,
   note,
+  image,
+  document,
 }
 
 extension VaultFieldTypeLabel on VaultFieldType {
@@ -25,29 +27,121 @@ extension VaultFieldTypeLabel on VaultFieldType {
     VaultFieldType.postalCode => 'Postal code',
     VaultFieldType.nic => 'NIC / ID number',
     VaultFieldType.note => 'Note',
+    VaultFieldType.image => 'Image',
+    VaultFieldType.document => 'Document',
   };
 }
 
+class VaultAttachment {
+  const VaultAttachment({
+    required this.id,
+    required this.fileName,
+    required this.mimeType,
+    required this.sizeBytes,
+    this.driveFileId,
+  });
+
+  final String id;
+  final String fileName;
+  final String mimeType;
+  final int sizeBytes;
+  final String? driveFileId;
+
+  bool get isUploaded => driveFileId != null && driveFileId!.isNotEmpty;
+
+  VaultAttachment copyWith({String? driveFileId}) => VaultAttachment(
+    id: id,
+    fileName: fileName,
+    mimeType: mimeType,
+    sizeBytes: sizeBytes,
+    driveFileId: driveFileId ?? this.driveFileId,
+  );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'id': id,
+    'fileName': fileName,
+    'mimeType': mimeType,
+    'sizeBytes': sizeBytes,
+    if (driveFileId != null) 'driveFileId': driveFileId,
+  };
+
+  factory VaultAttachment.fromJson(Map<String, Object?> json) =>
+      VaultAttachment(
+        id: json['id'] as String,
+        fileName: json['fileName'] as String? ?? 'Attachment',
+        mimeType: json['mimeType'] as String? ?? 'application/octet-stream',
+        sizeBytes: json['sizeBytes'] as int? ?? 0,
+        driveFileId: json['driveFileId'] as String?,
+      );
+}
+
 class VaultField {
+  // The `attachment` argument retains source compatibility with callers that
+  // still create a single-file field.
   const VaultField({
+    required String label,
+    required String value,
+    VaultFieldType type = VaultFieldType.text,
+    bool protected = false,
+    List<VaultAttachment> attachments = const <VaultAttachment>[],
+    VaultAttachment? attachment,
+  }) : this._(
+         label: label,
+         value: value,
+         type: type,
+         protected: protected,
+         attachments: attachments,
+         legacyAttachment: attachment,
+       );
+
+  const VaultField._({
     required this.label,
     required this.value,
     this.type = VaultFieldType.text,
     this.protected = false,
+    this.attachments = const <VaultAttachment>[],
+    this.legacyAttachment,
   });
 
   final String label;
   final String value;
   final VaultFieldType type;
   final bool protected;
+  final List<VaultAttachment> attachments;
+  final VaultAttachment? legacyAttachment;
+
+  List<VaultAttachment> get allAttachments =>
+      attachments.isEmpty && legacyAttachment != null
+      ? <VaultAttachment>[legacyAttachment!]
+      : attachments;
+
+  /// First attachment retained for compatibility with records and callers
+  /// written before fields supported multiple files.
+  VaultAttachment? get attachment =>
+      allAttachments.isEmpty ? null : allAttachments.first;
 
   bool get requiresBiometric => protected || type == VaultFieldType.password;
+
+  VaultField copyWith({
+    List<VaultAttachment>? attachments,
+    VaultAttachment? attachment,
+  }) => VaultField(
+    label: label,
+    value: value,
+    type: type,
+    protected: protected,
+    attachments:
+        attachments ??
+        (attachment == null ? allAttachments : <VaultAttachment>[attachment]),
+  );
 
   Map<String, Object?> toJson() => <String, Object?>{
     'label': label,
     'value': value,
     'type': type.name,
     'protected': requiresBiometric,
+    if (allAttachments.isNotEmpty)
+      'attachments': allAttachments.map((item) => item.toJson()).toList(),
   };
 
   factory VaultField.fromJson(Map<String, Object?> json) {
@@ -62,6 +156,24 @@ class VaultField {
       protected:
           (json['protected'] as bool? ?? false) ||
           type == VaultFieldType.password,
+      attachments: json['attachments'] is List
+          ? (json['attachments'] as List)
+                .whereType<Map>()
+                .map(
+                  (item) => VaultAttachment.fromJson(
+                    item.map((key, value) => MapEntry(key.toString(), value)),
+                  ),
+                )
+                .toList(growable: false)
+          : json['attachment'] is Map
+          ? <VaultAttachment>[
+              VaultAttachment.fromJson(
+                (json['attachment'] as Map).map(
+                  (key, value) => MapEntry(key.toString(), value),
+                ),
+              ),
+            ]
+          : const <VaultAttachment>[],
     );
   }
 }

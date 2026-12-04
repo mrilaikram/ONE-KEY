@@ -2,6 +2,10 @@
 
 One Key is an Android vault for everyday personal information and protected credentials. It is built with Flutter and is designed for offline-first use: ordinary details are available quickly after account restore, while sensitive credential fields require the device-specific One Key password or an enrolled biometric before they are shown.
 
+## New: photos and documents with your details
+
+Add multiple photos or documents to any detail field. Choose files from your phone or take a photo, then preview, open, share, or download them when needed. Optional Google Drive backup stores files in your own `One Key` folder. Start pending uploads or cleanup from the Home card and follow progress in an Android notification. See [What's New](CHANGELOG.md) for the full feature update.
+
 > **Project status:** active development. This repository is a public development project, not a security-audited password manager. Read the [security model](docs/SECURITY_MODEL.md) before storing real secrets or deploying your own Firebase project.
 
 ## What it does
@@ -13,9 +17,14 @@ One Key is an Android vault for everyday personal information and protected cred
 - Supports offline local reads and writes, with visible pending-backup state and retrying cloud sync.
 - Uses a high-entropy recovery key to restore the encrypted vault on a new device.
 - Supports dark and light themes, categories, search, copy actions, and expandable long details.
+- Saves multiple image and document attachments on each matching field in One Key's private app storage. The Android picker supports multi-select for gallery photos and documents; camera capture adds one photo at a time. Files can be previewed, opened, shared, downloaded, and queued for upload to the user's `One Key` Google Drive folder.
+- Shows pending Drive uploads and cleanup on the Home card. The user starts queued work explicitly; an Android foreground notification displays progress while the app is in the background or the screen is off.
+- Offers a one-confirmation Settings action to upload the original recovery key and account email to Firebase without encryption; this backup is off unless the user chooses it.
 - Targets Android 8.0 (API 26) and newer.
 
 The One Key device password is separate from Google and the phone unlock PIN. It gates protected-field access in the app. Biometrics are an alternate access method where enrolled and supported. The password is not a cloud account password.
+
+Attachment bytes are not encrypted. One Key keeps on-device copies in app-private storage and uploads them to a `One Key` Drive folder after Drive access is granted during setup. One Key requires the Drive email to match the sign-in email and silently restores that selection on later launches. When an attachment is removed, Drive deletion is queued until the vault sync succeeds; offline operations are retried later. The record metadata and Drive file ID remain part of the encrypted vault record. A plaintext recovery-key backup is optional and requires one confirmation in Settings; Firebase project administrators can read it if enabled. See the [security model](docs/SECURITY_MODEL.md).
 
 ## Quick start
 
@@ -50,6 +59,8 @@ flutter build apk --release
 ```
 
 The APK is created at `build/app/outputs/flutter-apk/app-release.apk`. The current Gradle setup uses the machine's debug signing key for local release builds. Configure a private release key before publishing; never commit a keystore or `android/key.properties`.
+
+The standard command creates a universal APK with ARMv7, ARM64, and x86_64 libraries. It is larger than an ABI-specific package. See [What's New](CHANGELOG.md) for attachment and background Drive details.
 
 ## Project guide
 

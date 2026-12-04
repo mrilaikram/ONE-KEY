@@ -39,9 +39,11 @@ dependencies:
   flutter_secure_storage: ^11.2.0
   flutter_svg: ^2.5.1
   go_router: ^18.1.5
+  http: ^1.6.0
   google_sign_in: ^7.2.0
   intl: ^0.20.3
   local_auth: ^3.0.2
+  mime: ^2.0.0
   path: ^1.9.1
   sqflite: ^2.4.6
   uuid: ^4.6.0

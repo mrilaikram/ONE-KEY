@@ -25,7 +25,18 @@ The file is ignored by Git. Do not rename it to a tracked example or commit it. 
 
    The web client ID is an OAuth client identifier, not a service-account secret. Keep it project-local anyway so clones are not tied to one Firebase project. Android's `google-services.json` also supplies native project configuration.
 
-## 3. Create Realtime Database and deploy rules
+## 3. Enable Google Drive attachments
+
+1. In Google Cloud Console for the same project, enable the **Google Drive API**.
+2. Configure the OAuth consent screen/Google Auth platform for your app. For an external app left in testing mode, add the Google accounts that will test One Key as test users.
+3. One Key requests only the `drive.file` scope during Google account setup. The user grants Drive access for the same Google account used to sign in. One Key saves that account selection and restores it silently on later launches; Settings and background uploads do not open the account chooser. Google can show a consent prompt again if access was skipped or revoked. The app rejects a Drive account whose email differs from the One Key sign-in email.
+4. Granting this scope lets One Key create and access files it creates or files the user opens with One Key. It does not request full read/write access to every Drive file. The user can later revoke the app in their Google Account's third-party access settings.
+
+One Key creates a `One Key` folder in the user's Drive and uploads original image/document bytes there without encryption. The record metadata and Drive file ID remain in the encrypted Firebase vault. Drive permission is separate from Firebase Authentication; signing in does not itself grant Drive access, so One Key requests the Drive scope during setup.
+
+Pending uploads and cleanup are user-started from the Home card or Settings. Android 13+ may request notification permission when a transfer starts so the foreground progress notification can be shown. Google Drive consent and Android notification permission are separate: Drive consent grants API access, while notification permission allows progress notifications.
+
+## 4. Create Realtime Database and deploy rules
 
 1. Create a Realtime Database instance in the Firebase Console. Select the region appropriate for your users and note the configured database URL.
 2. Keep the database in locked mode until the owner-scoped rules are deployed.
@@ -40,9 +51,11 @@ The file is ignored by Git. Do not rename it to a tracked example or commit it. 
 
 5. Review the deployed rules in the Firebase Console. The checked-in [`database.rules.json`](../database.rules.json) denies root access and allows an authenticated user to access only their own `users/{uid}` branch.
 
+The encrypted recovery envelope is stored in the vault for every account. Restore always asks the user to type the recovery key; the app never fills it from Firebase or local storage. Android secure storage retains the original key after setup or manual restore so the user can opt in with one confirmation in Settings. That action writes the same recovery key and account email as plaintext under `vault/accountRecovery`; Settings checks the presence of both fields to show backup status on a new device. Firebase project administrators can read the plaintext copy. Settings does not offer an option to remove it. Attachment file bytes are stored in the user's Google Drive without encryption.
+
 The rules currently enforce ownership but do not validate every record field, data size, or write frequency. Add schema/size constraints and test them with Firebase's rules tooling before using a production project with untrusted clients.
 
-## 4. Run the app
+## 5. Run the app
 
 ```powershell
 flutter pub get

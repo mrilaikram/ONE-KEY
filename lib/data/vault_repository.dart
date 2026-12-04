@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -11,9 +12,19 @@ import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 
 import '../core/crypto/vault_crypto.dart';
+import '../domain/local_attachment.dart';
 import '../domain/vault_record.dart';
+import 'drive_attachment_service.dart';
 
 enum VaultOpenResult { ready, newVault, needsRecovery }
+
+enum RecoveryKeyBackupStatus {
+  checking,
+  backedUp,
+  notBackedUp,
+  emailMismatch,
+  unavailable,
+}
 
 class VaultResetDetectedException implements Exception {
   const VaultResetDetectedException();
@@ -24,15 +35,20 @@ class VaultRepository {
     FirebaseAuth? auth,
     FirebaseDatabase? database,
     FlutterSecureStorage? secureStorage,
+    DriveAttachmentService? driveService,
   }) : _authOverride = auth,
        _databaseOverride = database,
-       _secureStorage = secureStorage ?? const FlutterSecureStorage();
+       _secureStorage = secureStorage ?? const FlutterSecureStorage(),
+       _driveService = driveService ?? DriveAttachmentService();
 
   static const String googleWebClientId = String.fromEnvironment(
     'GOOGLE_WEB_CLIENT_ID',
   );
   static const Uuid _uuid = Uuid();
   static const int _credentialKdfIterations = 120000;
+  static const int _cloudCiphertextChunkSize = 192 * 1024;
+  static const int _cloudCiphertextChunksPerWrite = 4;
+  static const int _cloudCiphertextChunkThreshold = 256 * 1024;
 
   final FirebaseAuth? _authOverride;
   final FirebaseDatabase? _databaseOverride;
@@ -40,17 +56,29 @@ class VaultRepository {
   FirebaseDatabase get _database =>
       _databaseOverride ?? FirebaseDatabase.instance;
   final FlutterSecureStorage _secureStorage;
+  final DriveAttachmentService _driveService;
   Database? _localDatabase;
   String? _activeUid;
   List<int>? _vaultKey;
   String? _vaultGeneration;
   String? _pendingGeneration;
   String? _pendingRecoveryEnvelope;
+  GoogleSignInAccount? _driveAccount;
   List<VaultRecord> _records = <VaultRecord>[];
+  List<PendingDriveAttachment> _pendingDriveAttachments =
+      <PendingDriveAttachment>[];
   final Set<String> _pendingBackupIds = <String>{};
+  int _pendingDriveDeletionCount = 0;
+  Future<void>? _realtimeReconnect;
+  DateTime? _lastRealtimeReconnectAt;
+  Future<void>? _driveAccountRestore;
 
   List<VaultRecord> get records => List<VaultRecord>.unmodifiable(_records);
   int get pendingBackupCount => _pendingBackupIds.length;
+  int get pendingDriveUploadCount => _pendingDriveAttachments.length;
+  int get pendingDriveDeletionCount => _pendingDriveDeletionCount;
+  List<PendingDriveAttachment> get pendingDriveAttachments =>
+      List<PendingDriveAttachment>.unmodifiable(_pendingDriveAttachments);
   bool isRecordBackedUp(String id) => !_pendingBackupIds.contains(id);
   User? get currentUser => _auth.currentUser;
 
@@ -64,9 +92,25 @@ class VaultRepository {
         'Google did not return an ID token. Check the Firebase Android app and OAuth client configuration.',
       );
     }
-    return _auth.signInWithCredential(
+    final credential = await _auth.signInWithCredential(
       GoogleAuthProvider.credential(idToken: idToken),
     );
+    final user = credential.user;
+    if (user == null ||
+        _normalizeEmail(user.email) != _normalizeEmail(account.email)) {
+      await _auth.signOut();
+      throw StateError(
+        'Sign in to One Key and Google Drive with the same Google email.',
+      );
+    }
+    // Keep the selected Google identity in memory, but do not request Drive
+    // scopes here. Opening the vault must not wait for Drive consent.
+    _driveAccount = account;
+    await _secureStorage.write(
+      key: _driveAccountName(user.uid),
+      value: _normalizeEmail(account.email),
+    );
+    return credential;
   }
 
   static Future<void>? _googleSignInReady;
@@ -84,143 +128,95 @@ class VaultRepository {
     _vaultGeneration = null;
     _pendingGeneration = null;
     _pendingRecoveryEnvelope = null;
+    _driveAccount = null;
+    _driveAccountRestore = null;
     _records = <VaultRecord>[];
+    _pendingDriveAttachments = <PendingDriveAttachment>[];
     _pendingBackupIds.clear();
+    _pendingDriveDeletionCount = 0;
     _lastSyncError = null;
     final database = _localDatabase;
     _localDatabase = null;
     await database?.close();
   }
 
-  Future<void> resetVault(User user) async {
-    final uid = user.uid;
-    await _waitForRealtimeConnection();
-    final newKey = VaultCrypto.randomBytes(32);
-    final recoveryCode = VaultCrypto.randomSecret();
-    final generation = _uuid.v4();
-    final envelope = await _wrapVaultKey(uid, newKey, recoveryCode);
-    final envelopeJson = jsonEncode(envelope.toJson());
-
-    await _secureStorage.write(
-      key: _pendingResetName(uid),
-      value: jsonEncode(<String, String>{
-        'key': base64Url.encode(newKey).replaceAll('=', ''),
-        'code': recoveryCode,
-        'envelope': envelopeJson,
-        'generation': generation,
-      }),
+  Future<void> _waitForRealtimeConnection() async {
+    final connected = await ensureRealtimeConnection(
+      timeout: const Duration(seconds: 10),
     );
-
-    try {
-      await _vaultReference(uid)
-          .set(<String, Object?>{
-            'generation': generation,
-            'resetAt': ServerValue.timestamp,
-            'recoveryEnvelope': envelope.toJson(),
-          })
-          .timeout(const Duration(seconds: 12));
-    } catch (_) {
-      var checked = false;
-      var committed = false;
-      try {
-        await _waitForRealtimeConnection();
-        final current = await _vaultReference(uid)
-            .get()
-            .timeout(const Duration(seconds: 6));
-        checked = true;
-        committed = _mapValue(current.value)['generation'] == generation;
-      } catch (_) {
-        // Preserve the encrypted reset intent if the result is still unknown.
-      }
-      if (!committed) {
-        if (checked) await _clearPendingReset(uid);
-        throw StateError('Could not confirm the vault reset with Firebase.');
-      }
+    if (!connected) {
+      throw TimeoutException(
+        'Could not connect to Firebase Realtime Database.',
+      );
     }
-
-    await _completePendingReset(
-      uid,
-      encodedKey: base64Url.encode(newKey).replaceAll('=', ''),
-      generation: generation,
-      recoveryCode: recoveryCode,
-      envelopeJson: envelopeJson,
-    );
   }
 
-  Future<void> _finishPendingReset(String uid) async {
-    final pendingReset = await _secureStorage.read(key: _pendingResetName(uid));
-    if (pendingReset == null) return;
-    final reset = jsonDecode(pendingReset) as Map<String, dynamic>;
-    final encodedKey = reset['key']! as String;
-    final generation = reset['generation']! as String;
-    final recoveryCode = reset['code']! as String;
-    final envelopeJson = reset['envelope']! as String;
+  Future<bool> ensureRealtimeConnection({
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    try {
+      await _database.goOnline();
+    } catch (_) {
+      // The database client may already be starting its connection.
+    }
+    try {
+      return await waitForRealtimeConnection(timeout: timeout);
+    } catch (_) {
+      return false;
+    }
+  }
 
-    await _waitForRealtimeConnection();
-    final remote = await _vaultReference(uid)
-        .get()
-        .timeout(const Duration(seconds: 6));
-    final root = _mapValue(remote.value);
-    if (root['generation'] != generation) {
-      await _clearPendingReset(uid);
+  Future<void> _reconnectRealtimeDatabase() {
+    final active = _realtimeReconnect;
+    if (active != null) return active;
+    final reconnect = () async {
+      try {
+        await _database.goOffline();
+      } catch (_) {
+        // Always follow a shutdown attempt with goOnline.
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      await _database.goOnline();
+    }();
+    late final Future<void> tracked;
+    tracked = reconnect.whenComplete(() {
+      if (identical(_realtimeReconnect, tracked)) _realtimeReconnect = null;
+    });
+    _realtimeReconnect = tracked;
+    return tracked;
+  }
+
+  /// Restarts a stalled RTDB socket at most once per cooldown window.
+  ///
+  /// This is called by the controller only after `.info/connected` stays false
+  /// or a realtime request times out, so ordinary navigation never interrupts
+  /// an active database session.
+  Future<void> recoverRealtimeConnection() async {
+    final active = _realtimeReconnect;
+    if (active != null) {
+      await active;
       return;
     }
-    await _completePendingReset(
-      uid,
-      encodedKey: encodedKey,
-      generation: generation,
-      recoveryCode: recoveryCode,
-      envelopeJson: envelopeJson,
-    );
+    final now = DateTime.now();
+    final last = _lastRealtimeReconnectAt;
+    if (last != null && now.difference(last) < const Duration(seconds: 20)) {
+      return;
+    }
+    _lastRealtimeReconnectAt = now;
+    await _reconnectRealtimeDatabase();
   }
 
-  Future<void> _completePendingReset(
-    String uid, {
-    required String encodedKey,
-    required String generation,
-    required String recoveryCode,
-    required String envelopeJson,
+  Future<bool> waitForRealtimeConnection({
+    Duration timeout = const Duration(seconds: 3),
   }) async {
-    await _discardLocalVault(uid, deleteDatabaseFile: true);
-    await _secureStorage.write(key: _keyName(uid), value: encodedKey);
-    await _secureStorage.write(key: _generationName(uid), value: generation);
-    await _secureStorage.write(
-      key: _pendingRecoveryCodeName(uid),
-      value: recoveryCode,
-    );
-    await _secureStorage.write(
-      key: _pendingEnvelopeName(uid),
-      value: envelopeJson,
-    );
-    await _secureStorage.write(
-      key: _recoveryEnvelopeName(uid),
-      value: envelopeJson,
-    );
-    await _clearPendingReset(uid);
-    _activeUid = uid;
-    _vaultKey = base64Url.decode(_padBase64(encodedKey));
-    _vaultGeneration = generation;
-    _pendingGeneration = generation;
-    _pendingRecoveryEnvelope = envelopeJson;
-  }
-
-  Future<void> _clearPendingReset(String uid) async {
-    await _secureStorage.delete(key: _pendingResetName(uid));
-  }
-
-  Future<void> _waitForRealtimeConnection() async {
-    await _database
-        .ref('.info/connected')
-        .onValue
-        .timeout(
-          const Duration(seconds: 12),
-          onTimeout: (sink) => sink.addError(
-            TimeoutException(
-              'Could not connect to Firebase Realtime Database.',
-            ),
-          ),
-        )
-        .firstWhere((event) => event.snapshot.value == true);
+    try {
+      await realtimeConnectionChanges
+          .firstWhere((connected) => connected)
+          .timeout(timeout);
+      return true;
+    } on TimeoutException {
+      return false;
+    }
   }
 
   Future<void> _discardLocalVault(
@@ -230,6 +226,7 @@ class VaultRepository {
     await _secureStorage.delete(key: _keyName(uid));
     await _secureStorage.delete(key: _generationName(uid));
     await _secureStorage.delete(key: _pendingRecoveryCodeName(uid));
+    await _secureStorage.delete(key: _issuedRecoveryCodeName(uid));
     await _secureStorage.delete(key: _pendingEnvelopeName(uid));
     await _secureStorage.delete(key: _recoveryEnvelopeName(uid));
     await _clearCredentialPassword(uid);
@@ -244,12 +241,12 @@ class VaultRepository {
     _pendingRecoveryEnvelope = null;
     _records = <VaultRecord>[];
     _pendingBackupIds.clear();
+    _pendingDriveDeletionCount = 0;
     _activeUid = uid;
     await _openLocalDatabase(uid);
   }
 
   Future<VaultOpenResult> openForUser(User user) async {
-    await _finishPendingReset(user.uid);
     _activeUid = user.uid;
     _pendingRecoveryEnvelope = null;
     _records = <VaultRecord>[];
@@ -267,13 +264,15 @@ class VaultRepository {
     }
 
     await _waitForRealtimeConnection();
-    final remote = await _vaultReference(user.uid)
-        .get()
-        .timeout(const Duration(seconds: 12));
-    final remoteVault = _mapValue(remote.value);
-    _pendingGeneration = remoteVault['generation'] as String?;
-    final envelopeValue = remoteVault['recoveryEnvelope'];
-    if (envelopeValue is Map) {
+    final reference = _vaultReference(user.uid);
+    final metadata = await Future.wait<DataSnapshot>(<Future<DataSnapshot>>[
+      reference.child('generation').get(),
+      reference.child('recoveryEnvelope').get(),
+      reference.child('recordIndex').get(),
+    ]).timeout(const Duration(seconds: 12));
+    _pendingGeneration = metadata[0].value as String?;
+    final envelopeValue = _mapValue(metadata[1].value);
+    if (envelopeValue.isNotEmpty) {
       _pendingRecoveryEnvelope = jsonEncode(envelopeValue);
       await _secureStorage.write(
         key: _recoveryEnvelopeName(user.uid),
@@ -282,7 +281,14 @@ class VaultRepository {
       return VaultOpenResult.needsRecovery;
     }
 
-    final existingRecords = _mapValue(remoteVault['records']);
+    var existingRecords = _mapValue(metadata[2].value);
+    if (existingRecords.isEmpty) {
+      final legacySnapshot = await reference
+          .child('records')
+          .get()
+          .timeout(const Duration(seconds: 12));
+      existingRecords = _mapValue(legacySnapshot.value);
+    }
     if (existingRecords.isNotEmpty) {
       throw StateError(
         'This account has vault data but no recovery envelope. The vault cannot be safely opened.',
@@ -332,7 +338,28 @@ class VaultRepository {
     if (envelopeString == null) {
       throw StateError('The recovery envelope is missing. Start setup again.');
     }
+    final recoveryCode = await _secureStorage.read(
+      key: _pendingRecoveryCodeName(uid),
+    );
+    if (recoveryCode == null || recoveryCode.isEmpty) {
+      throw StateError('The recovery key is missing. Retry vault setup.');
+    }
+    await _secureStorage.write(
+      key: _issuedRecoveryCodeName(uid),
+      value: recoveryCode,
+    );
+    final envelope = (jsonDecode(envelopeString) as Map).map(
+      (key, value) => MapEntry(key.toString(), value),
+    );
+    await _waitForRealtimeConnection();
+    // Publish only the encrypted envelope. The plaintext recovery code is
+    // uploaded only through the explicit Settings opt-in flow.
+    await _vaultReference(uid).update(<String, Object?>{
+      'generation': _vaultGeneration ?? _uuid.v4(),
+      'recoveryEnvelope': envelope,
+    });
     await _secureStorage.delete(key: _pendingRecoveryCodeName(uid));
+    await _secureStorage.delete(key: _pendingEnvelopeName(uid));
     await _secureStorage.write(
       key: _recoveryEnvelopeName(uid),
       value: envelopeString,
@@ -374,6 +401,12 @@ class VaultRepository {
       value: base64Url.encode(clearKey).replaceAll('=', ''),
     );
     await _secureStorage.write(
+      key: _issuedRecoveryCodeName(uid),
+      value: base64Url
+          .encode(VaultCrypto.decodeSecret(recoveryCode))
+          .replaceAll('=', ''),
+    );
+    await _secureStorage.write(
       key: _recoveryEnvelopeName(uid),
       value: encodedEnvelope,
     );
@@ -385,6 +418,501 @@ class VaultRepository {
     }
     await _loadLocalRecords();
     await _clearCredentialPassword(uid);
+  }
+
+  Stream<bool> get realtimeConnectionChanges => _database
+      .ref('.info/connected')
+      .onValue
+      .map((event) => event.snapshot.value == true);
+
+  Future<bool> hasInternetConnection() => _driveService.hasInternetConnection();
+
+  Future<void> connectDrive() async {
+    final accessToken = await _driveAccessToken(requestPermission: true);
+    final uid = _requireUid();
+    final folderId = await _driveService.findOrCreateFolder(accessToken);
+    await _secureStorage.write(key: _driveFolderName(uid), value: folderId);
+    await _secureStorage.write(
+      key: _driveAccountName(uid),
+      value: _normalizeEmail(_auth.currentUser?.email),
+    );
+  }
+
+  Future<void> syncDriveAttachments() async {
+    // Keep Drive work behind an explicit action. Firebase sync must not prompt
+    // for a Google account or make extra Drive requests in the background.
+    await _driveAccessToken(requestPermission: true);
+    await _maintainDriveAttachments();
+  }
+
+  Future<Map<String, Object?>> prepareDriveBackgroundWork() async {
+    final accessToken = await _driveAccessToken(requestPermission: true);
+    final uid = _requireUid();
+    var folderId = await _secureStorage.read(key: _driveFolderName(uid));
+    if (folderId == null || folderId.isEmpty) {
+      folderId = await _driveService.findOrCreateFolder(accessToken);
+      await _secureStorage.write(key: _driveFolderName(uid), value: folderId);
+    }
+
+    final linkedDriveIds = _linkedDriveFileIds(_records);
+    final localRows = await _localDb.query('attachments');
+    final localDriveIds = <String>{
+      for (final row in localRows)
+        if (row['drive_file_id'] is String &&
+            (row['drive_file_id'] as String).isNotEmpty)
+          row['drive_file_id']! as String,
+    };
+    final protectedDriveIds = <String>{...linkedDriveIds, ...localDriveIds};
+    final remoteFiles = await _driveService.listFilesInFolder(
+      accessToken: accessToken,
+      folderId: folderId,
+    );
+    for (final file in remoteFiles) {
+      if (!protectedDriveIds.contains(file.id)) {
+        await _queueDriveDeletion(file.id);
+      }
+    }
+
+    final deletionRows = await _localDb.query(
+      'drive_deletions',
+      orderBy: 'queued_at ASC',
+    );
+    for (final row in deletionRows) {
+      final driveFileId = row['drive_file_id']! as String;
+      if (protectedDriveIds.contains(driveFileId)) {
+        await _localDb.delete(
+          'drive_deletions',
+          where: 'drive_file_id = ?',
+          whereArgs: <Object?>[driveFileId],
+        );
+      }
+    }
+    final tasks = <Map<String, Object?>>[
+      for (final pending in _pendingDriveAttachments)
+        <String, Object?>{
+          'action': 'upload',
+          'ownerUid': uid,
+          'attachmentId': pending.id,
+          'path': pending.path,
+          'fileName': pending.attachment.fileName,
+          'mimeType': pending.attachment.mimeType,
+        },
+      for (final row in deletionRows)
+        if (!protectedDriveIds.contains(row['drive_file_id']! as String))
+          <String, Object?>{
+            'action': 'delete',
+            'ownerUid': uid,
+            'driveFileId': row['drive_file_id']! as String,
+          },
+    ];
+    await _refreshPendingAttachmentCache();
+    return <String, Object?>{
+      'accessToken': accessToken,
+      'folderId': folderId,
+      'tasks': tasks,
+    };
+  }
+
+  Future<void> finishDriveBackgroundTask(Map<String, Object?> result) async {
+    if (result['ownerUid'] != _activeUid) return;
+    final action = result['action'] as String?;
+    final error = (result['error'] as String? ?? '').trim();
+    if (action == 'delete') {
+      final driveFileId = result['driveFileId'] as String? ?? '';
+      if (error.isEmpty && driveFileId.isNotEmpty) {
+        await _localDb.delete(
+          'drive_deletions',
+          where: 'drive_file_id = ?',
+          whereArgs: <Object?>[driveFileId],
+        );
+      }
+      await _refreshPendingAttachmentCache();
+      return;
+    }
+    if (action != 'upload') return;
+
+    final attachmentId = result['attachmentId'] as String? ?? '';
+    if (attachmentId.isEmpty) return;
+    if (error.isNotEmpty) {
+      await setAttachmentStatus(attachmentId, 'failed');
+      await _refreshPendingAttachmentCache();
+      return;
+    }
+    final driveFileId = result['uploadedDriveFileId'] as String? ?? '';
+    if (driveFileId.isEmpty) {
+      await setAttachmentStatus(attachmentId, 'failed');
+      await _refreshPendingAttachmentCache();
+      return;
+    }
+
+    VaultRecord? linkedRecord;
+    for (final record in _records) {
+      if (record.fields.any(
+        (field) => field.allAttachments.any((item) => item.id == attachmentId),
+      )) {
+        linkedRecord = record;
+        break;
+      }
+    }
+    if (linkedRecord == null) {
+      await _localDb.delete(
+        'attachments',
+        where: 'id = ?',
+        whereArgs: <Object?>[attachmentId],
+      );
+      await _queueDriveDeletion(driveFileId);
+      await _refreshPendingAttachmentCache();
+      return;
+    }
+
+    final attachmentRows = await _localDb.query(
+      'attachments',
+      columns: <String>['local_path'],
+      where: 'id = ?',
+      whereArgs: <Object?>[attachmentId],
+      limit: 1,
+    );
+    final localPath = attachmentRows.isEmpty
+        ? null
+        : attachmentRows.first['local_path'] as String?;
+    await _localDb.insert('attachments', <String, Object?>{
+      'id': attachmentId,
+      'local_path': localPath,
+      'status': 'uploaded',
+      'drive_file_id': driveFileId,
+      'updated_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+    final updatedFields = linkedRecord.fields
+        .map((field) {
+          var changed = false;
+          final attachments = field.allAttachments
+              .map((attachment) {
+                if (attachment.id != attachmentId) return attachment;
+                changed = true;
+                return attachment.copyWith(driveFileId: driveFileId);
+              })
+              .toList(growable: false);
+          return changed ? field.copyWith(attachments: attachments) : field;
+        })
+        .toList(growable: false);
+    await save(linkedRecord.copyWith(fields: updatedFields));
+  }
+
+  Future<RecoveryKeyBackupStatus> recoveryKeyBackupStatus() async {
+    final uid = _requireUid();
+    try {
+      await _waitForRealtimeConnection();
+      final reference = _vaultReference(uid).child('accountRecovery');
+      final snapshots = await Future.wait<DataSnapshot>(<Future<DataSnapshot>>[
+        reference.child('email').get().timeout(const Duration(seconds: 8)),
+        reference
+            .child('recoveryKey')
+            .get()
+            .timeout(const Duration(seconds: 8)),
+      ]);
+      final email = _normalizeEmail(snapshots[0].value as String?);
+      final recoveryCode = snapshots[1].value as String?;
+      if (email.isEmpty || recoveryCode == null || recoveryCode.isEmpty) {
+        return RecoveryKeyBackupStatus.notBackedUp;
+      }
+      if (email != _normalizeEmail(_auth.currentUser?.email)) {
+        return RecoveryKeyBackupStatus.emailMismatch;
+      }
+      return RecoveryKeyBackupStatus.backedUp;
+    } catch (_) {
+      return RecoveryKeyBackupStatus.unavailable;
+    }
+  }
+
+  Future<void> uploadRecoveryKeyBackup({String? recoveryCode}) async {
+    final uid = _requireUid();
+    final user = _auth.currentUser;
+    final email = _normalizeEmail(user?.email);
+    if (email.isEmpty || user?.emailVerified != true) {
+      throw StateError('Verify the Google email signed in to One Key first.');
+    }
+    final entered = recoveryCode?.trim().isNotEmpty == true
+        ? recoveryCode!.trim()
+        : await _secureStorage.read(key: _issuedRecoveryCodeName(uid));
+    if (entered == null || entered.isEmpty) {
+      throw StateError(
+        'Your recovery key is not saved on this device. Enter it once to enable the backup.',
+      );
+    }
+
+    final encodedEnvelope = await _loadRecoveryEnvelope(uid);
+    final envelopeMap = (jsonDecode(encodedEnvelope) as Map).map(
+      (key, value) => MapEntry(key.toString(), value),
+    );
+    late final List<int> decodedKey;
+    try {
+      decodedKey = await VaultCrypto.decrypt(
+        CipherEnvelope.fromJson(envelopeMap),
+        VaultCrypto.decodeSecret(entered),
+        associatedData: 'one-key-vault-key:$uid:v1',
+      );
+    } catch (_) {
+      throw StateError('That recovery key does not match this vault.');
+    }
+    if (!_constantTimeEqual(decodedKey, _requireKey())) {
+      throw StateError('That recovery key does not match this vault.');
+    }
+
+    // Preserve the generated code's canonical Base64URL spelling. This is the
+    // same key the user received; no new recovery key is generated here.
+    final exactCode = base64Url
+        .encode(VaultCrypto.decodeSecret(entered))
+        .replaceAll('=', '');
+    await _waitForRealtimeConnection();
+    await _vaultReference(uid)
+        .child('accountRecovery')
+        .update(<String, Object?>{
+          'email': user!.email,
+          'recoveryKey': exactCode,
+          'backupEnabled': true,
+          'uploadedAt': ServerValue.timestamp,
+        });
+    await _secureStorage.write(
+      key: _issuedRecoveryCodeName(uid),
+      value: exactCode,
+    );
+  }
+
+  Future<void> _restoreDriveAccount(String uid) async {
+    if (_driveAccount != null) return;
+    final active = _driveAccountRestore;
+    if (active != null) return active;
+    late final Future<void> tracked;
+    tracked = _doRestoreDriveAccount(uid).whenComplete(() {
+      if (identical(_driveAccountRestore, tracked)) _driveAccountRestore = null;
+    });
+    _driveAccountRestore = tracked;
+    return tracked;
+  }
+
+  Future<void> _doRestoreDriveAccount(String uid) async {
+    try {
+      final expectedEmail = _normalizeEmail(
+        await _secureStorage.read(key: _driveAccountName(uid)),
+      );
+      if (expectedEmail.isEmpty ||
+          expectedEmail != _normalizeEmail(_auth.currentUser?.email)) {
+        return;
+      }
+      await _initializeGoogleSignIn();
+      final attempt = GoogleSignIn.instance.attemptLightweightAuthentication();
+      if (attempt == null) return;
+      final account = await attempt;
+      if (_activeUid == uid &&
+          _normalizeEmail(_auth.currentUser?.email) == expectedEmail &&
+          account != null &&
+          _normalizeEmail(account.email) == expectedEmail) {
+        _driveAccount = account;
+      }
+    } catch (_) {
+      // Never show an account picker while restoring a saved Drive selection.
+    }
+  }
+
+  Future<String> _driveAccessToken({bool requestPermission = false}) async {
+    await _initializeGoogleSignIn();
+    await _restoreDriveAccount(_requireUid());
+    var account = _driveAccount;
+    final signedInEmail = _normalizeEmail(_auth.currentUser?.email);
+    // This method is called only by an explicit Drive action. It is safe to
+    // show the account picker here, while keeping ordinary app launch silent.
+    account ??= await GoogleSignIn.instance.authenticate();
+    if (signedInEmail.isEmpty ||
+        _normalizeEmail(account.email) != signedInEmail) {
+      throw StateError(
+        'Choose the same Google account that is signed in to One Key.',
+      );
+    }
+    _driveAccount = account;
+    await _secureStorage.write(
+      key: _driveAccountName(_requireUid()),
+      value: signedInEmail,
+    );
+    final client = account.authorizationClient;
+    final authorization = await client.authorizationForScopes(<String>[
+      DriveAttachmentService.driveScope,
+    ]);
+    if (authorization != null) return authorization.accessToken;
+    if (!requestPermission) {
+      throw StateError('Google Drive access has not been granted.');
+    }
+    return (await client.authorizeScopes(<String>[
+      DriveAttachmentService.driveScope,
+    ])).accessToken;
+  }
+
+  String _normalizeEmail(String? email) => (email ?? '').trim().toLowerCase();
+
+  Future<String> uploadAttachment({
+    required String attachmentId,
+    required String filePath,
+    required String fileName,
+    required String mimeType,
+    required void Function(double progress) onProgress,
+  }) async {
+    final token = await _driveAccessToken(requestPermission: true);
+    final uid = _requireUid();
+    var folderId = await _secureStorage.read(key: _driveFolderName(uid));
+    if (folderId == null || folderId.isEmpty) {
+      folderId = await _driveService.findOrCreateFolder(token);
+      await _secureStorage.write(key: _driveFolderName(uid), value: folderId);
+    }
+    final fileId = await _driveService.upload(
+      accessToken: token,
+      folderId: folderId,
+      attachmentId: attachmentId,
+      path: filePath,
+      fileName: fileName,
+      mimeType: mimeType,
+      onProgress: onProgress,
+    );
+    await _localDb.insert('attachments', <String, Object?>{
+      'id': attachmentId,
+      'local_path': filePath,
+      'status': 'uploaded',
+      'drive_file_id': fileId,
+      'updated_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    return fileId;
+  }
+
+  Future<void> setAttachmentStatus(String id, String status) async {
+    final changed = await _localDb.update(
+      'attachments',
+      <String, Object?>{
+        'status': status,
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      where: 'id = ?',
+      whereArgs: <Object?>[id],
+    );
+    if (changed == 0) {
+      await _localDb.insert('attachments', <String, Object?>{
+        'id': id,
+        'status': status,
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      });
+    }
+  }
+
+  Future<void> cacheLocalAttachment({
+    required String id,
+    required String filePath,
+    String status = 'staged',
+  }) async {
+    await _localDb.insert('attachments', <String, Object?>{
+      'id': id,
+      'local_path': filePath,
+      'status': status,
+      'updated_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<String?> localAttachmentPath(String id) async {
+    final rows = await _localDb.query(
+      'attachments',
+      columns: <String>['local_path'],
+      where: 'id = ?',
+      whereArgs: <Object?>[id],
+      limit: 1,
+    );
+    final localPath = rows.isEmpty ? null : rows.first['local_path'] as String?;
+    if (localPath == null || !await File(localPath).exists()) return null;
+    return localPath;
+  }
+
+  Future<void> removeLocalAttachment(String id) async {
+    final rows = await _localDb.query(
+      'attachments',
+      columns: <String>['local_path', 'drive_file_id'],
+      where: 'id = ?',
+      whereArgs: <Object?>[id],
+      limit: 1,
+    );
+    if (rows.isNotEmpty) {
+      final driveFileId = rows.first['drive_file_id'] as String?;
+      if (driveFileId != null && driveFileId.isNotEmpty) {
+        await _queueDriveDeletion(driveFileId);
+      }
+      final filePath = rows.first['local_path'] as String?;
+      if (filePath != null) {
+        try {
+          await File(filePath).delete();
+        } catch (_) {
+          // The cache row is still removed if a stale file cannot be deleted.
+        }
+      }
+    }
+    await _localDb.delete(
+      'attachments',
+      where: 'id = ?',
+      whereArgs: <Object?>[id],
+    );
+    await _refreshPendingAttachmentCache();
+  }
+
+  Future<String> downloadAttachment({
+    required String attachmentId,
+    required String driveFileId,
+    required String fileName,
+    required String destination,
+    required void Function(double progress) onProgress,
+  }) async {
+    final token = await _driveAccessToken(requestPermission: true);
+    await _driveService.download(
+      accessToken: token,
+      fileId: driveFileId,
+      destination: destination,
+      onProgress: onProgress,
+    );
+    await _localDb.insert('attachments', <String, Object?>{
+      'id': attachmentId,
+      'local_path': destination,
+      'status': 'downloaded',
+      'drive_file_id': driveFileId,
+      'updated_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    return destination;
+  }
+
+  Future<void> uploadPendingAttachment(
+    PendingDriveAttachment pending,
+    void Function(double progress) onProgress,
+  ) async {
+    await setAttachmentStatus(pending.id, 'uploading');
+    try {
+      final driveId = await uploadAttachment(
+        attachmentId: pending.id,
+        filePath: pending.path,
+        fileName: pending.attachment.fileName,
+        mimeType: pending.attachment.mimeType,
+        onProgress: onProgress,
+      );
+      final record = _records.firstWhere((item) => item.id == pending.recordId);
+      final fields = record.fields
+          .map((field) {
+            var changed = false;
+            final attachments = field.allAttachments
+                .map((attachment) {
+                  if (attachment.id != pending.id) return attachment;
+                  changed = true;
+                  return attachment.copyWith(driveFileId: driveId);
+                })
+                .toList(growable: false);
+            return changed ? field.copyWith(attachments: attachments) : field;
+          })
+          .toList(growable: false);
+      await save(record.copyWith(fields: fields));
+    } catch (_) {
+      await setAttachmentStatus(pending.id, 'failed');
+      rethrow;
+    }
   }
 
   Future<bool> hasCredentialPassword() async {
@@ -560,6 +1088,12 @@ class VaultRepository {
     if (!_constantTimeEqual(recoveredKey, _requireKey())) {
       throw StateError('The recovery key does not match this vault.');
     }
+    await _secureStorage.write(
+      key: _issuedRecoveryCodeName(uid),
+      value: base64Url
+          .encode(VaultCrypto.decodeSecret(recoveryCode))
+          .replaceAll('=', ''),
+    );
     await setCredentialPassword(newPassword);
   }
 
@@ -612,6 +1146,8 @@ class VaultRepository {
   Future<void> save(VaultRecord record) async {
     _requireUid();
     final key = _requireKey();
+    final previousMatches = _records.where((item) => item.id == record.id);
+    final previous = previousMatches.isEmpty ? null : previousMatches.first;
     final updated = record.copyWith(
       updatedAt: DateTime.now().millisecondsSinceEpoch,
     );
@@ -627,12 +1163,44 @@ class VaultRepository {
       'ciphertext': encrypted.ciphertext,
       'mac': encrypted.mac,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+    for (final field in updated.fields) {
+      for (final attachment in field.allAttachments) {
+        final rows = await _localDb.query(
+          'attachments',
+          columns: <String>['local_path'],
+          where: 'id = ?',
+          whereArgs: <Object?>[attachment.id],
+          limit: 1,
+        );
+        final localPath = rows.isEmpty ? null : rows.first['local_path'];
+        await _localDb.insert('attachments', <String, Object?>{
+          'id': attachment.id,
+          'local_path': localPath,
+          'status': attachment.isUploaded ? 'uploaded' : 'pending',
+          'drive_file_id': attachment.driveFileId,
+          'updated_at': updated.updatedAt,
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+    }
     _pendingBackupIds.add(updated.id);
     _records = <VaultRecord>[
       for (final existing in _records)
         if (existing.id != updated.id) existing,
       if (!updated.deleted) updated,
     ]..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    if (previous != null) {
+      final stillLinkedDriveIds = _linkedDriveFileIds(_records);
+      for (final field in previous.fields) {
+        for (final attachment in field.allAttachments) {
+          final oldDriveId = attachment.driveFileId;
+          if (oldDriveId != null && !stillLinkedDriveIds.contains(oldDriveId)) {
+            await _queueDriveDeletion(oldDriveId);
+          }
+        }
+      }
+    }
+    await _pruneUnlinkedLocalAttachments();
+    await _refreshPendingAttachmentCache();
     await _setSyncError(null);
   }
 
@@ -650,14 +1218,24 @@ class VaultRepository {
   Future<void> sync() async {
     final uid = _requireUid();
     final key = _requireKey();
+    final previouslyLinkedDriveIds = _linkedDriveFileIds(_records);
     try {
       await _waitForRealtimeConnection();
       final reference = _vaultReference(uid);
       final metadata = await Future.wait<DataSnapshot>(<Future<DataSnapshot>>[
-        reference.child('generation').get(),
-        reference.child('recoveryEnvelope').get(),
-        reference.child('resetAt').get(),
-        reference.child('recordIndex').get(),
+        reference
+            .child('generation')
+            .get()
+            .timeout(const Duration(seconds: 20)),
+        reference
+            .child('recoveryEnvelope')
+            .get()
+            .timeout(const Duration(seconds: 20)),
+        reference.child('resetAt').get().timeout(const Duration(seconds: 20)),
+        reference
+            .child('recordIndex')
+            .get()
+            .timeout(const Duration(seconds: 20)),
       ]);
       final remoteGeneration = metadata[0].value as String?;
       final remoteEnvelope = _mapValue(metadata[1].value);
@@ -722,8 +1300,11 @@ class VaultRepository {
       if (remoteGeneration == null) {
         await reference.child('generation').set(localGeneration);
       }
-      if (pendingEnvelope != null) {
-        final envelope = jsonDecode(pendingEnvelope) as Map<String, Object?>;
+      var envelopeForCloud = pendingEnvelope;
+      if (envelopeForCloud != null) {
+        final envelope = (jsonDecode(envelopeForCloud) as Map).map(
+          (field, value) => MapEntry(field.toString(), value),
+        );
         await reference.update(<String, Object?>{
           'generation': localGeneration,
           'recoveryEnvelope': envelope,
@@ -753,7 +1334,11 @@ class VaultRepository {
           remoteValue = snapshot.value;
         }
         if (remoteValue is! Map) continue;
-        final remoteRow = _mapValue(remoteValue);
+        final remoteRow = await _expandCloudCiphertext(
+          uid,
+          id,
+          _mapValue(remoteValue),
+        );
         final remoteRecord = await _decryptRecord(id, remoteRow, key);
         if (remoteRecord.updatedAt > localUpdated) {
           await _writeLocalRecord(remoteRecord, remoteRow);
@@ -780,6 +1365,13 @@ class VaultRepository {
       }
 
       await _loadLocalRecords();
+      final stillLinkedDriveIds = _linkedDriveFileIds(_records);
+      for (final fileId in previouslyLinkedDriveIds.difference(
+        stillLinkedDriveIds,
+      )) {
+        await _queueDriveDeletion(fileId);
+      }
+      await _pruneUnlinkedLocalAttachments();
       await _setSyncError(null);
     } catch (error) {
       await _setSyncError(error.toString());
@@ -788,12 +1380,13 @@ class VaultRepository {
   }
 
   String newRecordId() => _uuid.v4();
+  String newAttachmentId() => _uuid.v4();
 
   Future<void> _openLocalDatabase(String uid) async {
     final dbPath = await _localDatabasePath(uid);
     _localDatabase = await openDatabase(
       dbPath,
-      version: 2,
+      version: 4,
       onCreate: (database, version) async {
         await database.execute('''
           CREATE TABLE records (
@@ -805,12 +1398,46 @@ class VaultRepository {
             cloud_updated_at INTEGER
           )
         ''');
+        await database.execute('''
+          CREATE TABLE attachments (
+            id TEXT PRIMARY KEY,
+            local_path TEXT,
+            status TEXT NOT NULL,
+            drive_file_id TEXT,
+            updated_at INTEGER NOT NULL
+          )
+        ''');
+        await database.execute('''
+          CREATE TABLE drive_deletions (
+            drive_file_id TEXT PRIMARY KEY,
+            queued_at INTEGER NOT NULL
+          )
+        ''');
       },
       onUpgrade: (database, oldVersion, newVersion) async {
         if (oldVersion < 2) {
           await database.execute(
             'ALTER TABLE records ADD COLUMN cloud_updated_at INTEGER',
           );
+        }
+        if (oldVersion < 3) {
+          await database.execute('''
+            CREATE TABLE attachments (
+              id TEXT PRIMARY KEY,
+              local_path TEXT,
+              status TEXT NOT NULL,
+              drive_file_id TEXT,
+              updated_at INTEGER NOT NULL
+            )
+          ''');
+        }
+        if (oldVersion < 4) {
+          await database.execute('''
+            CREATE TABLE drive_deletions (
+              drive_file_id TEXT PRIMARY KEY,
+              queued_at INTEGER NOT NULL
+            )
+          ''');
         }
       },
     );
@@ -852,6 +1479,160 @@ class VaultRepository {
             .where((record) => !record.deleted)
             .toList()
           ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    await _pruneUnlinkedLocalAttachments();
+    await _refreshPendingAttachmentCache();
+  }
+
+  Future<void> _refreshPendingAttachmentCache() async {
+    final localRows = await _localDb.query('attachments');
+    final local = <String, Map<String, Object?>>{
+      for (final row in localRows)
+        row['id']! as String: row.map((key, value) => MapEntry(key, value)),
+    };
+    final pending = <PendingDriveAttachment>[];
+    for (final record in _records) {
+      for (final field in record.fields) {
+        for (final attachment in field.allAttachments) {
+          if (attachment.isUploaded) continue;
+          final row = local[attachment.id];
+          final localPath = row?['local_path'] as String?;
+          final status = row?['status'] as String?;
+          if (localPath == null || !await File(localPath).exists()) continue;
+          if (status != 'pending' && status != 'failed') continue;
+          pending.add(
+            PendingDriveAttachment(
+              id: attachment.id,
+              recordId: record.id,
+              recordTitle: record.title,
+              label: field.label,
+              attachment: attachment,
+              path: localPath,
+            ),
+          );
+        }
+      }
+    }
+    _pendingDriveAttachments = pending;
+    final deletionRows = await _localDb.rawQuery(
+      'SELECT COUNT(*) AS count FROM drive_deletions',
+    );
+    _pendingDriveDeletionCount = deletionRows.isEmpty
+        ? 0
+        : deletionRows.first['count'] as int? ?? 0;
+  }
+
+  Set<String> _linkedAttachmentIds(List<VaultRecord> records) => <String>{
+    for (final record in records)
+      for (final field in record.fields)
+        for (final attachment in field.allAttachments) attachment.id,
+  };
+
+  Set<String> _linkedDriveFileIds(List<VaultRecord> records) => <String>{
+    for (final record in records)
+      for (final field in record.fields)
+        for (final attachment in field.allAttachments)
+          if (attachment.driveFileId case final String id) id,
+  };
+
+  Future<void> _queueDriveDeletion(String driveFileId) async {
+    if (driveFileId.isEmpty) return;
+    await _localDb.insert('drive_deletions', <String, Object?>{
+      'drive_file_id': driveFileId,
+      'queued_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    final rows = await _localDb.rawQuery(
+      'SELECT COUNT(*) AS count FROM drive_deletions',
+    );
+    _pendingDriveDeletionCount = rows.isEmpty
+        ? 0
+        : rows.first['count'] as int? ?? 0;
+  }
+
+  Future<void> _pruneUnlinkedLocalAttachments() async {
+    final linkedAttachmentIds = _linkedAttachmentIds(_records);
+    final linkedDriveFileIds = _linkedDriveFileIds(_records);
+    final rows = await _localDb.query('attachments');
+    for (final row in rows) {
+      final id = row['id']! as String;
+      if (linkedAttachmentIds.contains(id)) continue;
+      final driveFileId = row['drive_file_id'] as String?;
+      if (driveFileId != null &&
+          driveFileId.isNotEmpty &&
+          !linkedDriveFileIds.contains(driveFileId)) {
+        await _queueDriveDeletion(driveFileId);
+      }
+      final localPath = row['local_path'] as String?;
+      if (localPath != null) {
+        try {
+          await File(localPath).delete();
+        } catch (_) {
+          // The local row is still removed; an orphan scan can retry cleanup.
+        }
+      }
+      await _localDb.delete(
+        'attachments',
+        where: 'id = ?',
+        whereArgs: <Object?>[id],
+      );
+    }
+  }
+
+  Future<void> _maintainDriveAttachments() async {
+    try {
+      final accessToken = await _driveAccessToken(requestPermission: false);
+      final uid = _requireUid();
+      var folderId = await _secureStorage.read(key: _driveFolderName(uid));
+      if (folderId == null || folderId.isEmpty) {
+        folderId = await _driveService.findOrCreateFolder(accessToken);
+        await _secureStorage.write(key: _driveFolderName(uid), value: folderId);
+      }
+
+      final linkedIds = _linkedDriveFileIds(_records);
+      final localRows = await _localDb.query('attachments');
+      final localIds = <String>{
+        for (final row in localRows)
+          if (row['drive_file_id'] is String &&
+              (row['drive_file_id'] as String).isNotEmpty)
+            row['drive_file_id']! as String,
+      };
+      final protectedIds = <String>{...linkedIds, ...localIds};
+
+      final files = await _driveService.listFilesInFolder(
+        accessToken: accessToken,
+        folderId: folderId,
+      );
+      for (final file in files) {
+        if (!protectedIds.contains(file.id)) {
+          await _queueDriveDeletion(file.id);
+        }
+      }
+
+      final deletions = await _localDb.query(
+        'drive_deletions',
+        orderBy: 'queued_at ASC',
+      );
+      for (final deletion in deletions) {
+        final fileId = deletion['drive_file_id']! as String;
+        if (protectedIds.contains(fileId)) {
+          await _localDb.delete(
+            'drive_deletions',
+            where: 'drive_file_id = ?',
+            whereArgs: <Object?>[fileId],
+          );
+          continue;
+        }
+        await _driveService.delete(accessToken: accessToken, fileId: fileId);
+        await _localDb.delete(
+          'drive_deletions',
+          where: 'drive_file_id = ?',
+          whereArgs: <Object?>[fileId],
+        );
+      }
+      await _refreshPendingAttachmentCache();
+    } catch (_) {
+      // Keep deletion work durable; Settings can explicitly retry it.
+      rethrow;
+    }
   }
 
   Future<VaultRecord> _decryptRecord(
@@ -905,15 +1686,120 @@ class VaultRepository {
   Future<void> _uploadRow(String uid, Map<String, Object?> row) async {
     final id = row['id']! as String;
     final updatedAt = row['updated_at'];
-    await _vaultReference(uid).update(<String, Object?>{
-      'records/$id': <String, Object?>{
-        'updatedAt': updatedAt,
-        'nonce': row['nonce'],
-        'ciphertext': row['ciphertext'],
-        'mac': row['mac'],
-      },
-      'recordIndex/$id': updatedAt,
-    });
+    final ciphertext = row['ciphertext']! as String;
+    final reference = _vaultReference(uid);
+    final activePayloadSnapshot = await reference
+        .child('recordPayloads/$id/active')
+        .get()
+        .timeout(const Duration(seconds: 12));
+    final previousPayloadId = activePayloadSnapshot.value as String?;
+    final useChunks = ciphertext.length > _cloudCiphertextChunkThreshold;
+    String? payloadId;
+    var chunkCount = 0;
+    if (useChunks) {
+      payloadId = _uuid.v4().replaceAll('-', '');
+      final chunks = <String>[];
+      for (
+        var start = 0;
+        start < ciphertext.length;
+        start += _cloudCiphertextChunkSize
+      ) {
+        final end = (start + _cloudCiphertextChunkSize).clamp(
+          0,
+          ciphertext.length,
+        );
+        chunks.add(ciphertext.substring(start, end));
+      }
+      chunkCount = chunks.length;
+      try {
+        final payloadReference = reference.child(
+          'recordPayloads/$id/payloads/$payloadId',
+        );
+        for (
+          var first = 0;
+          first < chunks.length;
+          first += _cloudCiphertextChunksPerWrite
+        ) {
+          final last = (first + _cloudCiphertextChunksPerWrite).clamp(
+            0,
+            chunks.length,
+          );
+          await payloadReference
+              .update(<String, Object?>{
+                for (var index = first; index < last; index++)
+                  'chunk_${index.toString().padLeft(6, '0')}': chunks[index],
+              })
+              .timeout(const Duration(seconds: 30));
+        }
+      } catch (_) {
+        try {
+          await reference
+              .child('recordPayloads/$id/payloads/$payloadId')
+              .remove();
+        } catch (_) {
+          // A retry will use a fresh payload ID; orphaned chunks are ignored.
+        }
+        rethrow;
+      }
+    }
+
+    await reference
+        .update(<String, Object?>{
+          'records/$id': <String, Object?>{
+            'updatedAt': updatedAt,
+            'nonce': row['nonce'],
+            if (useChunks) ...<String, Object?>{
+              'ciphertextPayloadId': payloadId,
+              'ciphertextChunkCount': chunkCount,
+            } else
+              'ciphertext': ciphertext,
+            'mac': row['mac'],
+          },
+          'recordIndex/$id': updatedAt,
+          'recordPayloads/$id/active': payloadId,
+        })
+        .timeout(const Duration(seconds: 30));
+
+    if (previousPayloadId != null && previousPayloadId != payloadId) {
+      try {
+        await reference
+            .child('recordPayloads/$id/payloads/$previousPayloadId')
+            .remove()
+            .timeout(const Duration(seconds: 10));
+      } catch (_) {
+        // The new manifest is already active; stale encrypted chunks are safe.
+      }
+    }
+  }
+
+  Future<Map<String, Object?>> _expandCloudCiphertext(
+    String uid,
+    String recordId,
+    Map<String, Object?> row,
+  ) async {
+    if (row['ciphertext'] is String) return row;
+    final payloadId = row['ciphertextPayloadId'];
+    final chunkCount = row['ciphertextChunkCount'];
+    if (payloadId is! String ||
+        payloadId.isEmpty ||
+        chunkCount is! int ||
+        chunkCount < 1) {
+      throw const FormatException('The cloud backup record is incomplete.');
+    }
+    final chunksSnapshot = await _vaultReference(uid)
+        .child('recordPayloads/$recordId/payloads/$payloadId')
+        .get()
+        .timeout(const Duration(seconds: 30));
+    final chunks = _mapValue(chunksSnapshot.value);
+    final ciphertext = StringBuffer();
+    for (var index = 0; index < chunkCount; index++) {
+      final chunk = chunks['chunk_${index.toString().padLeft(6, '0')}'];
+      if (chunk is! String) {
+        throw const FormatException('The cloud backup record is incomplete.');
+      }
+      ciphertext.write(chunk);
+    }
+    return <String, Object?>{...row, 'ciphertext': ciphertext.toString()};
   }
 
   Future<CipherEnvelope> _wrapVaultKey(
@@ -950,12 +1836,14 @@ class VaultRepository {
   String _keyName(String uid) => 'vault_key_$uid';
   String _generationName(String uid) => 'vault_generation_$uid';
   String _pendingRecoveryCodeName(String uid) => 'pending_recovery_code_$uid';
+  String _issuedRecoveryCodeName(String uid) => 'issued_recovery_code_$uid';
   String _pendingEnvelopeName(String uid) => 'pending_recovery_envelope_$uid';
   String _recoveryEnvelopeName(String uid) => 'recovery_envelope_$uid';
-  String _pendingResetName(String uid) => 'pending_vault_reset_$uid';
   String _credentialGateName(String uid) => 'credential_gate_$uid';
   String _credentialFailuresName(String uid) => 'credential_failures_$uid';
   String _credentialLockUntilName(String uid) => 'credential_lock_until_$uid';
+  String _driveFolderName(String uid) => 'drive_folder_$uid';
+  String _driveAccountName(String uid) => 'drive_account_$uid';
 
   String _padBase64(String value) =>
       value.padRight((value.length + 3) ~/ 4 * 4, '=');

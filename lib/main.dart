@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_database/firebase_database.dart';
@@ -10,6 +11,9 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:local_auth/local_auth.dart';
 
 import 'app/vault_controller.dart';
+import 'data/drive_attachment_service.dart';
+import 'data/vault_repository.dart';
+import 'platform/attachment_platform.dart';
 import 'domain/vault_record.dart';
 
 const MethodChannel _nativeChannel = MethodChannel('onekey/security');
@@ -65,7 +69,9 @@ Future<void> _initializeFirebase() {
   if (existing != null) return existing;
   final initialization = () async {
     if (Firebase.apps.isEmpty) await Firebase.initializeApp();
-    FirebaseDatabase.instance.setPersistenceEnabled(true);
+    final database = FirebaseDatabase.instance;
+    database.setPersistenceEnabled(true);
+    database.setPersistenceCacheSizeBytes(50 * 1024 * 1024);
   }();
   _firebaseReady = initialization;
   return initialization.catchError((Object error) {
@@ -179,16 +185,31 @@ class _AppGate extends ConsumerStatefulWidget {
   ConsumerState<_AppGate> createState() => _AppGateState();
 }
 
-class _AppGateState extends ConsumerState<_AppGate> {
+class _AppGateState extends ConsumerState<_AppGate>
+    with WidgetsBindingObserver {
   Object? startupError;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(ProviderScope.containerOf(context).read(appThemeProvider).load());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(_boot());
     });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(ref.read(vaultProvider).onAppResumed());
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
   }
 
   Future<void> _boot() async {
@@ -361,7 +382,7 @@ class _SignInScreen extends ConsumerWidget {
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        'Sign in with Google to open your encrypted details and sync them across your devices.',
+                        'Sign in with Google to open your encrypted details. Drive is requested only when you choose a file action or connect it in Settings.',
                         style: TextStyle(
                           color: Theme.of(context).colorScheme.onSurfaceVariant,
                           height: 1.5,
@@ -472,7 +493,7 @@ class _NewRecoveryScreenState extends State<_NewRecoveryScreen> {
                 ),
                 const SizedBox(height: 10),
                 Text(
-                  'This key is needed to restore your encrypted vault on a new phone. One Key cannot reset it for you. Store it somewhere private and separate from this device.',
+                  'This is the one recovery key for your vault. Save it somewhere private. It is not uploaded automatically; you can choose to back it up without encryption from Settings.',
                   style: TextStyle(
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
                     height: 1.55,
@@ -522,7 +543,7 @@ class _NewRecoveryScreenState extends State<_NewRecoveryScreen> {
                   value: saved,
                   onChanged: (value) => setState(() => saved = value ?? false),
                   title: const Text(
-                    'I saved this key somewhere safe',
+                    'I understand this key is stored unencrypted in Firebase',
                     style: TextStyle(fontSize: 14),
                   ),
                   controlAffinity: ListTileControlAffinity.leading,
@@ -556,7 +577,7 @@ class _NewRecoveryScreenState extends State<_NewRecoveryScreen> {
                   ),
                 const SizedBox(height: 12),
                 Text(
-                  'This is shown once. Protect it like a master key.',
+                  'After leaving this screen, One Key will not retrieve this key from local storage or Firebase. Enter it yourself whenever you restore your vault.',
                   style: TextStyle(
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
                     fontSize: 12,
@@ -940,25 +961,6 @@ class _RestoreScreenState extends State<_RestoreScreen> {
                   ).read(vaultProvider).signOut(),
                   child: const Text('Use a different Google account'),
                 ),
-                const SizedBox(height: 8),
-                OutlinedButton.icon(
-                  onPressed: busy ? null : _confirmResetVault,
-                  icon: const Icon(Icons.delete_forever_outlined),
-                  label: const Text('Reset this vault'),
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: Theme.of(context).colorScheme.error,
-                    minimumSize: const Size.fromHeight(48),
-                  ),
-                ),
-                const SizedBox(height: 7),
-                Text(
-                  'Permanently delete the saved vault on this account and start fresh.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    fontSize: 11,
-                  ),
-                ),
               ],
             ),
           ),
@@ -966,43 +968,6 @@ class _RestoreScreenState extends State<_RestoreScreen> {
       ),
     ),
   );
-
-  Future<void> _confirmResetVault() async {
-    final shouldReset = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        icon: Icon(
-          Icons.delete_forever_outlined,
-          color: Theme.of(context).colorScheme.primary,
-        ),
-        title: const Text('Delete and reset this vault?'),
-        content: const Text(
-          'This permanently deletes the encrypted vault stored for this Google account. You will start an empty vault and receive a new recovery key. This cannot be undone.',
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('Keep my vault'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(context).colorScheme.error,
-              foregroundColor: Theme.of(context).colorScheme.onError,
-            ),
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('Delete and reset'),
-          ),
-        ],
-      ),
-    );
-    if (shouldReset != true || !mounted) return;
-    setState(() => busy = true);
-    await ProviderScope.containerOf(
-      context,
-      listen: false,
-    ).read(vaultProvider).resetVault();
-    if (mounted) setState(() => busy = false);
-  }
 }
 
 class _OpenErrorScreen extends ConsumerWidget {
@@ -1208,6 +1173,131 @@ class _VaultHomeState extends ConsumerState<_VaultHome> {
                           ),
                         ],
                       ),
+                      if (controller.pendingDriveUploadCount > 0 ||
+                          controller.pendingDriveDeletionCount > 0 ||
+                          controller.driveTransferActive) ...<Widget>[
+                        const SizedBox(height: 12),
+                        Divider(
+                          height: 1,
+                          color: Theme.of(context).colorScheme.outlineVariant,
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: <Widget>[
+                            Icon(
+                              controller.driveTransferActive
+                                  ? Icons.cloud_sync_rounded
+                                  : Icons.cloud_upload_outlined,
+                              size: 18,
+                              color: Theme.of(context).colorScheme.secondary,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: <Widget>[
+                                  Text(
+                                    controller.driveTransferActive
+                                        ? 'Drive work in progress'
+                                        : controller.driveTransferStarting
+                                        ? 'Starting Drive work'
+                                        : 'Drive work waiting',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    controller.driveTransferActive
+                                        ? '${controller.driveTransferCompleted.clamp(0, controller.driveTransferTotal)} of ${controller.driveTransferTotal} · ${controller.driveTransferFileName}'
+                                        : '${controller.pendingDriveUploadCount} upload · ${controller.pendingDriveDeletionCount} cleanup',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .onSurfaceVariant,
+                                      fontSize: 11,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (!controller.driveTransferActive)
+                              FilledButton.tonalIcon(
+                                onPressed: controller.driveTransferStarting
+                                    ? null
+                                    : () => unawaited(
+                                        controller.startPendingDriveWork(),
+                                      ),
+                                icon: controller.driveTransferStarting
+                                    ? const SizedBox(
+                                        width: 15,
+                                        height: 15,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                        ),
+                                      )
+                                    : const Icon(
+                                        Icons.play_arrow_rounded,
+                                        size: 17,
+                                      ),
+                                label: Text(
+                                  controller.driveTransferStarting
+                                      ? 'Starting'
+                                      : 'Start',
+                                ),
+                                style: FilledButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 11,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        if (controller.driveTransferActive) ...<Widget>[
+                          const SizedBox(height: 8),
+                          LinearProgressIndicator(
+                            value: controller.driveTransferTotal == 0
+                                ? null
+                                : ((controller.driveTransferCompleted +
+                                              controller
+                                                  .driveTransferProgress) /
+                                          controller.driveTransferTotal)
+                                      .clamp(0.0, 1.0),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '${controller.driveTransferStatus} · ${(controller.driveTransferProgress * 100).round()}%',
+                            style: TextStyle(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurfaceVariant,
+                              fontSize: 10,
+                            ),
+                          ),
+                        ] else if (controller.driveTransferStatus.isNotEmpty &&
+                            controller.driveTransferStatus !=
+                                'Drive work finished') ...<Widget>[
+                          const SizedBox(height: 4),
+                          Text(
+                            controller.driveTransferError ??
+                                controller.driveTransferStatus,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: controller.driveTransferError == null
+                                  ? Theme.of(context)
+                                        .colorScheme
+                                        .onSurfaceVariant
+                                  : Theme.of(context).colorScheme.error,
+                              fontSize: 10,
+                            ),
+                          ),
+                        ],
+                      ],
                     ],
                   ),
                 ),
@@ -1238,7 +1328,7 @@ class _VaultHomeState extends ConsumerState<_VaultHome> {
                         const SizedBox(width: 10),
                         Expanded(
                           child: Text(
-                            '${controller.pendingBackupCount} details are waiting for backup. Connect this phone to the internet to back them up safely.',
+                            '${controller.pendingBackupCount} details are waiting for Firebase backup. One Key will retry when Firebase is reachable.',
                             style: TextStyle(
                               color: Theme.of(context)
                                   .colorScheme
@@ -1418,13 +1508,13 @@ class _HomeSyncBadge extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
           Icon(
-            synced ? Icons.cloud_done_rounded : Icons.cloud_off_rounded,
+            synced ? Icons.cloud_done_rounded : Icons.cloud_upload_outlined,
             size: 13,
             color: color,
           ),
           const SizedBox(width: 5),
           Text(
-            synced ? 'Synced' : 'Offline',
+            synced ? 'Synced' : 'Pending',
             style: TextStyle(
               color: color,
               fontSize: 10,
@@ -1828,7 +1918,8 @@ class _RecordDetailScreenState extends ConsumerState<_RecordDetailScreen>
                         size: 16,
                         color: Theme.of(context).colorScheme.primary,
                       ),
-                    if (!field.requiresBiometric)
+                    if (!field.requiresBiometric &&
+                        field.allAttachments.isEmpty)
                       IconButton(
                         tooltip: 'Copy ${field.label}',
                         visualDensity: VisualDensity.compact,
@@ -1838,7 +1929,23 @@ class _RecordDetailScreenState extends ConsumerState<_RecordDetailScreen>
                   ],
                 ),
                 const SizedBox(height: 4),
-                if (field.requiresBiometric)
+                if (field.allAttachments.isNotEmpty &&
+                    (field.type == VaultFieldType.image ||
+                        field.type == VaultFieldType.document))
+                  Column(
+                    children: field.allAttachments
+                        .map(
+                          (attachment) => Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: _AttachmentDetailTile(
+                              field: field,
+                              attachment: attachment,
+                            ),
+                          ),
+                        )
+                        .toList(growable: false),
+                  )
+                else if (field.requiresBiometric)
                   Text('••••••••••••', style: valueStyle)
                 else
                   _ExpandableDetailValue(value: field.value, style: valueStyle),
@@ -1910,6 +2017,299 @@ class _RecordDetailScreenState extends ConsumerState<_RecordDetailScreen>
       if (mounted) Navigator.pop(context);
     }
   }
+}
+
+class _AttachmentDetailTile extends ConsumerStatefulWidget {
+  const _AttachmentDetailTile({required this.field, required this.attachment});
+
+  final VaultField field;
+  final VaultAttachment attachment;
+
+  @override
+  ConsumerState<_AttachmentDetailTile> createState() =>
+      _AttachmentDetailTileState();
+}
+
+class _AttachmentDetailTileState extends ConsumerState<_AttachmentDetailTile> {
+  String? localPath;
+  bool checkingLocal = true;
+
+  VaultAttachment get attachment => widget.attachment;
+  bool get isImage => widget.field.type == VaultFieldType.image;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadLocalCopy());
+  }
+
+  @override
+  void didUpdateWidget(covariant _AttachmentDetailTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.attachment.id != attachment.id) {
+      localPath = null;
+      checkingLocal = true;
+      unawaited(_loadLocalCopy());
+    }
+  }
+
+  Future<void> _loadLocalCopy() async {
+    final path = await ref
+        .read(vaultProvider)
+        .localAttachmentPath(attachment.id);
+    if (mounted) {
+      setState(() {
+        localPath = path;
+        checkingLocal = false;
+      });
+    }
+  }
+
+  Future<void> _download() async {
+    final controller = ref.read(vaultProvider);
+    try {
+      if (!await controller.hasInternetConnection()) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Google Drive is unreachable. Check your internet connection and try again.',
+              ),
+            ),
+          );
+        }
+        return;
+      }
+      final path = await AttachmentPlatform.newDownloadPath(
+        attachment.id,
+        attachment.fileName,
+      );
+      final downloaded = await controller.downloadAttachment(
+        id: attachment.id,
+        driveFileId: attachment.driveFileId!,
+        fileName: attachment.fileName,
+        path: path,
+      );
+      if (mounted) setState(() => localPath = downloaded);
+    } catch (error) {
+      if (mounted) {
+        final message =
+            controller.driveErrors[attachment.id] ??
+            'Could not download this file from Google Drive. Try again.';
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(message)));
+      }
+    }
+  }
+
+  Future<void> _open() async {
+    final path = localPath;
+    if (path == null) return;
+    if (isImage) {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => _FullScreenAttachmentImage(
+            path: path,
+            name: attachment.fileName,
+            mimeType: attachment.mimeType,
+          ),
+        ),
+      );
+      return;
+    }
+    try {
+      await AttachmentPlatform.openFile(path, attachment.mimeType);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not open this document: $error')),
+        );
+      }
+    }
+  }
+
+  Future<void> _share() async {
+    final path = localPath;
+    if (path == null) return;
+    try {
+      await AttachmentPlatform.shareFile(path, attachment.mimeType);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not share this file: $error')),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = ref.watch(vaultProvider);
+    final progress = controller.driveProgress[attachment.id];
+    if (checkingLocal) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 14),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (localPath == null) {
+      if (attachment.isUploaded) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              'This file is in Google Drive but is not stored on this phone.',
+              style: TextStyle(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+                fontSize: 12,
+              ),
+            ),
+            const SizedBox(height: 9),
+            FilledButton.tonalIcon(
+              onPressed: progress == null ? _download : null,
+              icon: const Icon(Icons.download_rounded),
+              label: Text(
+                progress == null
+                    ? 'Download ${attachment.fileName}'
+                    : 'Downloading ${(progress * 100).round()}%',
+              ),
+            ),
+            if (progress != null) ...<Widget>[
+              const SizedBox(height: 8),
+              LinearProgressIndicator(value: progress),
+            ],
+          ],
+        );
+      }
+      return Text(
+        'The local file is missing and it has not been uploaded yet.',
+        style: TextStyle(
+          color: Theme.of(context).colorScheme.error,
+          fontSize: 12,
+        ),
+      );
+    }
+
+    final path = localPath!;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        if (isImage)
+          GestureDetector(
+            onTap: _open,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: Image.file(
+                File(path),
+                width: double.infinity,
+                height: 220,
+                fit: BoxFit.cover,
+                errorBuilder: (_, _, _) => Container(
+                  height: 120,
+                  alignment: Alignment.center,
+                  color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                  child: const Icon(Icons.broken_image_outlined, size: 32),
+                ),
+              ),
+            ),
+          )
+        else
+          Row(
+            children: <Widget>[
+              Icon(
+                Icons.description_outlined,
+                size: 28,
+                color: Theme.of(context).colorScheme.secondary,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  attachment.fileName,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontWeight: FontWeight.w500),
+                ),
+              ),
+            ],
+          ),
+        const SizedBox(height: 7),
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: Text(
+                '${_formatAttachmentSize(attachment.sizeBytes)} · ${attachment.isUploaded ? 'Backed up to Drive' : 'On this phone · waiting for Drive'}',
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  fontSize: 11,
+                ),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: _open,
+              icon: Icon(
+                isImage ? Icons.fullscreen_rounded : Icons.open_in_new_rounded,
+              ),
+              label: Text(isImage ? 'View' : 'Open'),
+            ),
+            IconButton(
+              tooltip: 'Share file',
+              onPressed: _share,
+              icon: const Icon(Icons.share_outlined),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _FullScreenAttachmentImage extends StatelessWidget {
+  const _FullScreenAttachmentImage({
+    required this.path,
+    required this.name,
+    required this.mimeType,
+  });
+
+  final String path;
+  final String name;
+  final String mimeType;
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(
+      title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis),
+      actions: <Widget>[
+        IconButton(
+          tooltip: 'Share image',
+          onPressed: () async {
+            try {
+              await AttachmentPlatform.shareFile(path, mimeType);
+            } catch (error) {
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('Could not share this image: $error')),
+                );
+              }
+            }
+          },
+          icon: const Icon(Icons.share_outlined),
+        ),
+      ],
+    ),
+    body: Center(
+      child: InteractiveViewer(
+        minScale: .5,
+        maxScale: 5,
+        child: Image.file(File(path), fit: BoxFit.contain),
+      ),
+    ),
+  );
+}
+
+String _formatAttachmentSize(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
 }
 
 class _CredentialAccessDialog extends ConsumerStatefulWidget {
@@ -2414,6 +2814,9 @@ class _RecordEditorScreenState extends State<_RecordEditorScreen> {
   late String selectedCategory;
   late final List<_FieldDraft> fields;
   static const String _newCategory = '__new_category__';
+  final Set<String> _stagedAttachmentIds = <String>{};
+  VaultController? _vaultController;
+  bool _saved = false;
   bool saving = false;
   String? error;
 
@@ -2438,12 +2841,21 @@ class _RecordEditorScreenState extends State<_RecordEditorScreen> {
     for (final field in fields) {
       field.dispose();
     }
+    if (!_saved && _vaultController != null) {
+      for (final id in _stagedAttachmentIds) {
+        unawaited(_vaultController!.removeLocalAttachment(id));
+      }
+    }
     unawaited(_applySecureWindow(false));
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    _vaultController ??= ProviderScope.containerOf(
+      context,
+      listen: false,
+    ).read(vaultProvider);
     final categories = <String>{
       'Personal',
       'Login',
@@ -2462,111 +2874,118 @@ class _RecordEditorScreenState extends State<_RecordEditorScreen> {
       categories.add(selectedCategory);
       categories.sort();
     }
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(widget.record == null ? 'Add detail' : 'Edit detail'),
-      ),
-      body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
-          children: <Widget>[
-            Text(
-              'DETAIL',
-              style: TextStyle(
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-                letterSpacing: 1.7,
-                fontSize: 11,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: titleController,
-              textCapitalization: TextCapitalization.words,
-              decoration: const InputDecoration(
-                labelText: 'Name',
-                hintText: 'e.g. Facebook, Home address, NIC',
-              ),
-            ),
-            const SizedBox(height: 12),
-            DropdownButtonFormField<String>(
-              initialValue: selectedCategory,
-              decoration: const InputDecoration(labelText: 'Category'),
-              items: <DropdownMenuItem<String>>[
-                ...categories.map(
-                  (category) => DropdownMenuItem<String>(
-                    value: category,
-                    child: Text(category),
-                  ),
+    return PopScope(
+      canPop: !fields.any((field) => field.uploading),
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(widget.record == null ? 'Add detail' : 'Edit detail'),
+        ),
+        body: SafeArea(
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
+            children: <Widget>[
+              Text(
+                'DETAIL',
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  letterSpacing: 1.7,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
                 ),
-                const DropdownMenuItem<String>(
-                  value: _newCategory,
-                  child: Text('＋  Create a category'),
-                ),
-              ],
-              onChanged: (value) {
-                if (value == null) return;
-                setState(() {
-                  selectedCategory = value;
-                  categoryController.text = value == _newCategory ? '' : value;
-                });
-              },
-            ),
-            if (selectedCategory == _newCategory) ...<Widget>[
+              ),
               const SizedBox(height: 10),
               TextField(
-                controller: categoryController,
+                controller: titleController,
                 textCapitalization: TextCapitalization.words,
                 decoration: const InputDecoration(
-                  labelText: 'New category name',
-                  hintText: 'e.g. Insurance',
+                  labelText: 'Name',
+                  hintText: 'e.g. Facebook, Home address, NIC',
                 ),
               ),
-            ],
-            const SizedBox(height: 24),
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: Text(
-                    'FIELDS',
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      letterSpacing: 1.7,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                initialValue: selectedCategory,
+                decoration: const InputDecoration(labelText: 'Category'),
+                items: <DropdownMenuItem<String>>[
+                  ...categories.map(
+                    (category) => DropdownMenuItem<String>(
+                      value: category,
+                      child: Text(category),
                     ),
                   ),
-                ),
-                TextButton.icon(
-                  onPressed: _addField,
-                  icon: const Icon(Icons.add_rounded, size: 18),
-                  label: const Text('Add field'),
+                  const DropdownMenuItem<String>(
+                    value: _newCategory,
+                    child: Text('＋  Create a category'),
+                  ),
+                ],
+                onChanged: (value) {
+                  if (value == null) return;
+                  setState(() {
+                    selectedCategory = value;
+                    categoryController.text = value == _newCategory
+                        ? ''
+                        : value;
+                  });
+                },
+              ),
+              if (selectedCategory == _newCategory) ...<Widget>[
+                const SizedBox(height: 10),
+                TextField(
+                  controller: categoryController,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: const InputDecoration(
+                    labelText: 'New category name',
+                    hintText: 'e.g. Insurance',
+                  ),
                 ),
               ],
-            ),
-            ...List<Widget>.generate(
-              fields.length,
-              (index) => _buildField(index),
-            ),
-            if (error != null) ...<Widget>[
-              const SizedBox(height: 10),
-              _MessageBanner(message: error!, error: true),
-            ],
-            const SizedBox(height: 18),
-            FilledButton(
-              onPressed: saving ? null : _save,
-              style: FilledButton.styleFrom(
-                minimumSize: const Size.fromHeight(52),
+              const SizedBox(height: 24),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      'FIELDS',
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        letterSpacing: 1.7,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  TextButton.icon(
+                    onPressed: _addField,
+                    icon: const Icon(Icons.add_rounded, size: 18),
+                    label: const Text('Add field'),
+                  ),
+                ],
               ),
-              child: saving
-                  ? const SizedBox(
-                      width: 21,
-                      height: 21,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Text('Save detail'),
-            ),
-          ],
+              ...List<Widget>.generate(
+                fields.length,
+                (index) => _buildField(index),
+              ),
+              if (error != null) ...<Widget>[
+                const SizedBox(height: 10),
+                _MessageBanner(message: error!, error: true),
+              ],
+              const SizedBox(height: 18),
+              FilledButton(
+                onPressed: saving || fields.any((field) => field.uploading)
+                    ? null
+                    : _save,
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size.fromHeight(52),
+                ),
+                child: saving
+                    ? const SizedBox(
+                        width: 21,
+                        height: 21,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text('Save detail'),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -2600,16 +3019,22 @@ class _RecordEditorScreenState extends State<_RecordEditorScreen> {
                         ),
                       )
                       .toList(),
-                  onChanged: (type) => setState(() {
-                    draft.type = type ?? VaultFieldType.text;
-                    draft.labelController.text =
-                        draft.labelController.text.isEmpty
-                        ? draft.type.label
-                        : draft.labelController.text;
-                    if (draft.type == VaultFieldType.password) {
-                      draft.protected = true;
+                  onChanged: (type) {
+                    final nextType = type ?? VaultFieldType.text;
+                    setState(() {
+                      draft.type = nextType;
+                      draft.labelController.text =
+                          draft.labelController.text.isEmpty
+                          ? nextType.label
+                          : draft.labelController.text;
+                      if (nextType == VaultFieldType.password) {
+                        draft.protected = true;
+                      }
+                    });
+                    if (!_isAttachmentType(nextType)) {
+                      unawaited(_clearDraftAttachments(draft));
                     }
-                  }),
+                  },
                 ),
               ),
               IconButton(
@@ -2634,51 +3059,58 @@ class _RecordEditorScreenState extends State<_RecordEditorScreen> {
             ),
           ),
           const SizedBox(height: 10),
-          TextField(
-            controller: draft.valueController,
-            obscureText: draft.requiresBiometric && !draft.showValue,
-            minLines: 1,
-            maxLines: draft.requiresBiometric ? 1 : 4,
-            decoration: InputDecoration(
-              labelText: 'Value',
-              hintText: 'Enter the detail to save',
-              suffixIcon: draft.requiresBiometric
-                  ? IconButton(
-                      onPressed: () =>
-                          setState(() => draft.showValue = !draft.showValue),
-                      icon: Icon(
-                        draft.showValue
-                            ? Icons.visibility_off_outlined
-                            : Icons.visibility_outlined,
-                      ),
-                    )
-                  : null,
-            ),
-          ),
-          const SizedBox(height: 8),
-          SwitchListTile.adaptive(
-            contentPadding: EdgeInsets.zero,
-            value: draft.requiresBiometric,
-            activeThumbColor: Theme.of(context).colorScheme.primary,
-            title: Text(
-              draft.requiresBiometric ? 'Protected field' : 'Standard field',
-              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-            ),
-            subtitle: Text(
-              draft.type == VaultFieldType.password
-                  ? 'Passwords always require your One Key password or biometrics'
-                  : draft.requiresBiometric
-                  ? 'One Key password or enrolled biometrics required to view or copy'
-                  : 'Available after your Google session is restored',
-              style: TextStyle(
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-                fontSize: 11,
+          if (_isAttachmentType(draft.type)) ...<Widget>[
+            _attachmentEditorControl(draft),
+          ] else ...<Widget>[
+            TextField(
+              controller: draft.valueController,
+              obscureText: draft.requiresBiometric && !draft.showValue,
+              minLines: 1,
+              maxLines: draft.requiresBiometric ? 1 : 4,
+              decoration: InputDecoration(
+                labelText: 'Value',
+                hintText: 'Enter the detail to save',
+                suffixIcon: draft.requiresBiometric
+                    ? IconButton(
+                        onPressed: () =>
+                            setState(() => draft.showValue = !draft.showValue),
+                        icon: Icon(
+                          draft.showValue
+                              ? Icons.visibility_off_outlined
+                              : Icons.visibility_outlined,
+                        ),
+                      )
+                    : null,
               ),
             ),
-            onChanged: draft.type == VaultFieldType.password
-                ? null
-                : (value) => setState(() => draft.protected = value),
-          ),
+            const SizedBox(height: 8),
+            SwitchListTile.adaptive(
+              contentPadding: EdgeInsets.zero,
+              value: draft.requiresBiometric,
+              activeThumbColor: Theme.of(context).colorScheme.primary,
+              title: Text(
+                draft.requiresBiometric ? 'Protected field' : 'Standard field',
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              subtitle: Text(
+                draft.type == VaultFieldType.password
+                    ? 'Passwords always require your One Key password or biometrics'
+                    : draft.requiresBiometric
+                    ? 'One Key password or enrolled biometrics required to view or copy'
+                    : 'Available after your Google session is restored',
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  fontSize: 11,
+                ),
+              ),
+              onChanged: draft.type == VaultFieldType.password
+                  ? null
+                  : (value) => setState(() => draft.protected = value),
+            ),
+          ],
         ],
       ),
     );
@@ -2686,8 +3118,405 @@ class _RecordEditorScreenState extends State<_RecordEditorScreen> {
 
   void _addField() => setState(() => fields.add(_FieldDraft()));
 
+  bool _isAttachmentType(VaultFieldType type) =>
+      type == VaultFieldType.image || type == VaultFieldType.document;
+
+  Widget _attachmentEditorControl(_FieldDraft draft) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: <Widget>[
+      if (draft.attachments.isEmpty)
+        Text(
+          draft.type == VaultFieldType.image
+              ? 'Choose one or more photos from your gallery, or take a new photo.'
+              : 'Choose one or more documents from this phone.',
+          style: TextStyle(
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
+            fontSize: 12,
+          ),
+        ),
+      for (final attachment in draft.attachments) ...<Widget>[
+        Row(
+          children: <Widget>[
+            Icon(
+              draft.type == VaultFieldType.image
+                  ? Icons.image_outlined
+                  : Icons.description_outlined,
+              color: Theme.of(context).colorScheme.secondary,
+            ),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    attachment.fileName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  Text(
+                    draft.uploadingAttachmentId == attachment.id
+                        ? 'Uploading ${(draft.uploadProgress * 100).round()}%'
+                        : attachment.isUploaded
+                        ? 'Backed up to Google Drive'
+                        : 'Saved on this phone · waiting for backup',
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      fontSize: 11,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              tooltip: 'Remove ${attachment.fileName}',
+              onPressed: draft.uploading
+                  ? null
+                  : () => _removeDraftAttachment(draft, attachment),
+              icon: const Icon(Icons.close_rounded),
+            ),
+          ],
+        ),
+        if (draft.uploadingAttachmentId == attachment.id) ...<Widget>[
+          const SizedBox(height: 6),
+          LinearProgressIndicator(value: draft.uploadProgress),
+        ],
+      ],
+      const SizedBox(height: 10),
+      OutlinedButton.icon(
+        onPressed: draft.uploading ? null : () => _pickAttachments(draft),
+        icon: Icon(
+          draft.type == VaultFieldType.image
+              ? Icons.add_a_photo_outlined
+              : Icons.attach_file_rounded,
+        ),
+        label: Text(
+          draft.type == VaultFieldType.image ? 'Add photos' : 'Add documents',
+        ),
+      ),
+    ],
+  );
+
+  Future<void> _pickAttachments(_FieldDraft draft) async {
+    final controller = _vaultController!;
+    try {
+      List<PickedAttachment> picked;
+      if (draft.type == VaultFieldType.image) {
+        final choice = await showModalBottomSheet<String>(
+          context: context,
+          builder: (context) => SafeArea(
+            child: Wrap(
+              children: <Widget>[
+                ListTile(
+                  leading: const Icon(Icons.photo_library_outlined),
+                  title: const Text('Choose photos from gallery'),
+                  onTap: () => Navigator.pop(context, 'gallery'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.camera_alt_outlined),
+                  title: const Text('Take a photo'),
+                  onTap: () => Navigator.pop(context, 'camera'),
+                ),
+              ],
+            ),
+          ),
+        );
+        if (choice == null) return;
+        if (choice == 'camera') {
+          final image = await AttachmentPlatform.pickImage(camera: true);
+          picked = image == null
+              ? <PickedAttachment>[]
+              : <PickedAttachment>[image];
+        } else {
+          picked = await AttachmentPlatform.pickImages();
+        }
+      } else {
+        picked = await AttachmentPlatform.pickDocuments();
+      }
+      if (picked.isEmpty || !mounted) return;
+
+      final added = <VaultAttachment>[];
+      final paths = <String, String>{};
+      try {
+        for (final file in picked) {
+          final id = controller.newAttachmentId();
+          await controller.cacheAttachment(id: id, path: file.path);
+          _stagedAttachmentIds.add(id);
+          paths[id] = file.path;
+          added.add(
+            VaultAttachment(
+              id: id,
+              fileName: file.name,
+              mimeType: file.mimeType,
+              sizeBytes: file.sizeBytes,
+            ),
+          );
+        }
+      } catch (_) {
+        for (final attachment in added) {
+          await controller.removeLocalAttachment(attachment.id);
+          _stagedAttachmentIds.remove(attachment.id);
+        }
+        rethrow;
+      }
+      if (!mounted) {
+        for (final attachment in added) {
+          await controller.removeLocalAttachment(attachment.id);
+          _stagedAttachmentIds.remove(attachment.id);
+        }
+        return;
+      }
+      setState(() {
+        draft.appendAttachments(added);
+        draft.valueController.clear();
+        if (draft.labelController.text.trim().isEmpty) {
+          draft.labelController.text = draft.type.label;
+        }
+      });
+
+      final bool? uploadNow = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          icon: const Icon(Icons.cloud_upload_outlined),
+          title: Text(
+            'Back up ${added.length} file${added.length == 1 ? '' : 's'}?',
+          ),
+          content: Text(
+            'Local copies are saved in One Key. Uploading sends the original, unencrypted files to the matching Google Drive account ${controller.user?.email ?? 'signed in to One Key'}. Google Drive access is requested only when you continue.',
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, null),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Keep on device'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Continue to Google'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted) return;
+      if (uploadNow == null) {
+        for (final attachment in added) {
+          await controller.removeLocalAttachment(attachment.id);
+          _stagedAttachmentIds.remove(attachment.id);
+        }
+        setState(
+          () => draft.attachments.removeWhere(
+            (item) => added.any((newItem) => newItem.id == item.id),
+          ),
+        );
+        return;
+      }
+      if (uploadNow == false) {
+        for (final attachment in added) {
+          await controller.cacheAttachment(
+            id: attachment.id,
+            path: paths[attachment.id]!,
+            status: 'pending',
+          );
+        }
+        return;
+      }
+
+      for (var index = 0; index < added.length; index++) {
+        final attachment = added[index];
+        final driveId = await _uploadOrQueueAttachment(
+          controller: controller,
+          draft: draft,
+          id: attachment.id,
+          path: paths[attachment.id]!,
+          fileName: attachment.fileName,
+          mimeType: attachment.mimeType,
+        );
+        if (!mounted) return;
+        if (driveId == null) {
+          await controller.removeLocalAttachment(attachment.id);
+          _stagedAttachmentIds.remove(attachment.id);
+          setState(
+            () => draft.attachments.removeWhere(
+              (item) => item.id == attachment.id,
+            ),
+          );
+        } else if (driveId.isEmpty) {
+          // Keep this one locally, then still try the remaining selected files.
+          continue;
+        } else {
+          setState(() {
+            final attachmentIndex = draft.attachments.indexWhere(
+              (item) => item.id == attachment.id,
+            );
+            if (attachmentIndex >= 0) {
+              draft.attachments[attachmentIndex] = attachment.copyWith(
+                driveFileId: driveId,
+              );
+            }
+            draft.uploadProgress = 1;
+          });
+        }
+      }
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(
+          () => this.error = error.message ?? 'Could not open the file picker.',
+        );
+      }
+    } catch (error) {
+      if (mounted) setState(() => this.error = error.toString());
+    }
+  }
+
+  Future<String?> _uploadOrQueueAttachment({
+    required VaultController controller,
+    required _FieldDraft draft,
+    required String id,
+    required String path,
+    required String fileName,
+    required String mimeType,
+  }) async {
+    while (mounted) {
+      final internetAvailable = await controller.hasInternetConnection();
+      if (!mounted) return null;
+      if (!internetAvailable) {
+        setState(() => draft.uploadingAttachmentId = null);
+        final choice = await showDialog<String>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            icon: const Icon(Icons.cloud_off_outlined),
+            title: const Text('Google Drive is unreachable'),
+            content: const Text(
+              'One Key cannot reach Google Drive right now. Check your phone’s internet connection. You can keep this file on the device and upload it later from Settings.',
+            ),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, 'discard'),
+                child: const Text('Discard file'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, 'keep'),
+                child: const Text('Keep on device'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, 'retry'),
+                child: const Text('Check connection'),
+              ),
+            ],
+          ),
+        );
+        if (!mounted) return null;
+        if (choice == 'keep') {
+          await controller.cacheAttachment(
+            id: id,
+            path: path,
+            status: 'pending',
+          );
+          return '';
+        }
+        if (choice != 'retry') return null;
+        continue;
+      }
+      setState(() {
+        draft.uploadingAttachmentId = id;
+        draft.uploadProgress = 0;
+      });
+      try {
+        final driveId = await controller.uploadAttachment(
+          id: id,
+          path: path,
+          fileName: fileName,
+          mimeType: mimeType,
+          onProgress: (progress) {
+            if (mounted) setState(() => draft.uploadProgress = progress);
+          },
+        );
+        if (mounted) setState(() => draft.uploadingAttachmentId = null);
+        return driveId;
+      } catch (uploadError) {
+        if (!mounted) return null;
+        setState(() => draft.uploadingAttachmentId = null);
+        final offline = DriveAttachmentException.isOfflineError(uploadError);
+        final driveStatus = uploadError is DriveAttachmentException
+            ? uploadError.statusCode
+            : null;
+        final content = offline
+            ? 'One Key could not reach Google Drive. Check your phone’s internet connection. The file is still saved on this device; you can keep it here and upload it later from Settings.'
+            : driveStatus == 401 || driveStatus == 403
+            ? 'Google Drive did not authorize this upload. Confirm One Key has Drive access for the Google account signed in to the app, then retry. The file is still saved on this phone.'
+            : 'The file is still saved on this phone, but Google Drive did not complete the backup. You can retry now or keep it here and upload it later from Settings.';
+        final choice = await showDialog<String>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: Text(
+              offline ? 'No internet connection' : 'Google Drive backup failed',
+            ),
+            content: Text(content),
+            actions: <Widget>[
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, 'discard'),
+                child: const Text('Discard file'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, 'keep'),
+                child: const Text('Keep on device'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, 'retry'),
+                child: const Text('Retry upload'),
+              ),
+            ],
+          ),
+        );
+        if (!mounted) return null;
+        if (choice == 'keep') {
+          await controller.cacheAttachment(
+            id: id,
+            path: path,
+            status: 'pending',
+          );
+          return '';
+        }
+        if (choice != 'retry') return null;
+      }
+    }
+    return null;
+  }
+
+  Future<void> _removeDraftAttachment(
+    _FieldDraft draft,
+    VaultAttachment attachment,
+  ) async {
+    if (_stagedAttachmentIds.remove(attachment.id)) {
+      await _vaultController?.removeLocalAttachment(attachment.id);
+    }
+    if (mounted) {
+      setState(
+        () => draft.attachments.removeWhere((item) => item.id == attachment.id),
+      );
+    }
+  }
+
+  Future<void> _clearDraftAttachments(_FieldDraft draft) async {
+    final attachments = List<VaultAttachment>.of(draft.attachments);
+    for (final attachment in attachments) {
+      if (_stagedAttachmentIds.remove(attachment.id)) {
+        await _vaultController?.removeLocalAttachment(attachment.id);
+      }
+    }
+    if (mounted) setState(() => draft.attachments.clear());
+  }
+
   void _removeField(int index) {
     final draft = fields.removeAt(index);
+    for (final attachment in draft.attachments) {
+      if (_stagedAttachmentIds.remove(attachment.id)) {
+        unawaited(_vaultController?.removeLocalAttachment(attachment.id));
+      }
+    }
     draft.dispose();
     setState(() {});
   }
@@ -2701,7 +3530,9 @@ class _RecordEditorScreenState extends State<_RecordEditorScreen> {
         .where(
           (field) =>
               field.labelController.text.trim().isNotEmpty &&
-              field.valueController.text.isNotEmpty,
+              (_isAttachmentType(field.type)
+                  ? field.attachments.isNotEmpty
+                  : field.valueController.text.isNotEmpty),
         )
         .map(
           (field) => VaultField(
@@ -2709,6 +3540,7 @@ class _RecordEditorScreenState extends State<_RecordEditorScreen> {
             value: field.valueController.text,
             type: field.type,
             protected: field.requiresBiometric,
+            attachments: field.attachments,
           ),
         )
         .toList(growable: false);
@@ -2730,6 +3562,7 @@ class _RecordEditorScreenState extends State<_RecordEditorScreen> {
       fields: filledFields,
       updatedAt: DateTime.now().millisecondsSinceEpoch,
     );
+    _saved = true;
     Navigator.pop(context, record);
   }
 }
@@ -2739,7 +3572,10 @@ class _FieldDraft {
     : labelController = TextEditingController(text: field?.label ?? ''),
       valueController = TextEditingController(text: field?.value ?? ''),
       type = field?.type ?? VaultFieldType.text,
-      protected = field?.requiresBiometric ?? false;
+      protected = field?.requiresBiometric ?? false,
+      attachments = List<VaultAttachment>.of(
+        field?.allAttachments ?? const <VaultAttachment>[],
+      );
 
   factory _FieldDraft.fromField(VaultField field) => _FieldDraft(field: field);
 
@@ -2747,9 +3583,20 @@ class _FieldDraft {
   final TextEditingController valueController;
   VaultFieldType type;
   bool protected;
+  final List<VaultAttachment> attachments;
   bool showValue = false;
+  String? uploadingAttachmentId;
+  double uploadProgress = 0;
 
   bool get requiresBiometric => protected || type == VaultFieldType.password;
+  bool get uploading => uploadingAttachmentId != null;
+
+  void appendAttachments(Iterable<VaultAttachment> additions) {
+    final knownIds = attachments.map((item) => item.id).toSet();
+    for (final attachment in additions) {
+      if (knownIds.add(attachment.id)) attachments.add(attachment);
+    }
+  }
 
   void dispose() {
     labelController.dispose();
@@ -2766,9 +3613,253 @@ class _SettingsScreen extends ConsumerStatefulWidget {
 
 class _SettingsScreenState extends ConsumerState<_SettingsScreen> {
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(ref.read(vaultProvider).refreshRecoveryKeyBackupStatus());
+      }
+    });
+  }
+
+  Future<void> _connectDrive() async {
+    try {
+      await ref.read(vaultProvider).connectDrive();
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Google Drive is ready.')));
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not connect Google Drive: $error')),
+        );
+      }
+    }
+  }
+
+  Future<void> _syncDriveFiles() async {
+    try {
+      await ref.read(vaultProvider).syncDriveAttachments();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Google Drive cleanup is up to date.')),
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not sync Google Drive files: $error')),
+        );
+      }
+    }
+  }
+
+  Future<void> _showFirebaseDiagnostics() async {
+    final controller = ref.read(vaultProvider);
+    final diagnostic =
+        controller.firebaseDiagnostic ??
+        (controller.syncError == null
+            ? null
+            : 'Most recent Firebase error:\n${controller.syncError}');
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        icon: const Icon(Icons.developer_mode_outlined),
+        title: const Text('Firebase diagnostics'),
+        content: SizedBox(
+          width: 480,
+          child: SingleChildScrollView(
+            child: SelectableText(
+              diagnostic ?? 'No Firebase error has been recorded in this app session. Use Retry to check the current connection.',
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+            ),
+          ),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: diagnostic == null
+                ? null
+                : () async {
+                    await Clipboard.setData(ClipboardData(text: diagnostic));
+                    if (!dialogContext.mounted) return;
+                    Navigator.pop(dialogContext);
+                    if (!mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Firebase diagnostic copied.'),
+                      ),
+                    );
+                  },
+            child: const Text('Copy details'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Close'),
+          ),
+          FilledButton(
+            onPressed: () async {
+              Navigator.pop(dialogContext);
+              await controller.sync();
+              if (mounted) setState(() {});
+            },
+            child: const Text('Retry Firebase'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _manageRecoveryKeyBackup() async {
+    final controller = ref.read(vaultProvider);
+    await controller.refreshRecoveryKeyBackupStatus();
+    if (!mounted) return;
+    switch (controller.recoveryKeyBackupStatus) {
+      case RecoveryKeyBackupStatus.backedUp:
+        await showDialog<void>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            icon: const Icon(Icons.cloud_done_outlined),
+            title: const Text('Recovery key is backed up'),
+            content: Text(
+              'Firebase has a plaintext recovery key backup for ${controller.user?.email ?? 'this account'}.',
+            ),
+            actions: <Widget>[
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Done'),
+              ),
+            ],
+          ),
+        );
+        return;
+      case RecoveryKeyBackupStatus.emailMismatch:
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'A recovery backup exists for a different email address.',
+            ),
+          ),
+        );
+        return;
+      case RecoveryKeyBackupStatus.unavailable:
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not check Firebase. Reconnect and try again.'),
+          ),
+        );
+        return;
+      case RecoveryKeyBackupStatus.checking:
+        return;
+      case RecoveryKeyBackupStatus.notBackedUp:
+        break;
+    }
+
+    if (!mounted) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        icon: const Icon(Icons.key_outlined),
+        title: const Text('Back up recovery key?'),
+        content: Text(
+          'One Key will save ${controller.user?.email ?? 'your Google email'} and this vault’s recovery key under your Firebase account. Both will be stored without encryption, so Firebase project administrators can read them. The app will still require you to enter the key when restoring a vault.',
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Confirm backup'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    try {
+      await controller.uploadRecoveryKeyBackup();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Recovery key backup uploaded.')),
+        );
+      }
+    } catch (error) {
+      final message = error.toString();
+      if (message.contains('not saved on this device')) {
+        final enteredKey = await _requestLegacyRecoveryKey();
+        if (enteredKey == null || !mounted) return;
+        try {
+          await controller.uploadRecoveryKeyBackup(recoveryCode: enteredKey);
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Recovery key backup uploaded.')),
+            );
+          }
+        } catch (legacyError) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('Could not upload recovery key: $legacyError'),
+              ),
+            );
+          }
+        }
+        return;
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not upload recovery key: $error')),
+        );
+      }
+    }
+  }
+
+  Future<String?> _requestLegacyRecoveryKey() async {
+    final keyController = TextEditingController();
+    final enteredKey = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Enter your existing recovery key once'),
+        content: TextField(
+          controller: keyController,
+          autocorrect: false,
+          enableSuggestions: false,
+          obscureText: true,
+          decoration: const InputDecoration(labelText: 'Recovery key'),
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, keyController.text),
+            child: const Text('Continue'),
+          ),
+        ],
+      ),
+    );
+    keyController.dispose();
+    return enteredKey;
+  }
+
+  @override
   Widget build(BuildContext context) {
     final controller = ref.watch(vaultProvider);
     final currentTheme = ref.watch(appThemeProvider).themeMode;
+    final recoveryBackupSubtitle = switch (controller.recoveryKeyBackupStatus) {
+      RecoveryKeyBackupStatus.checking => 'Checking Firebase…',
+      RecoveryKeyBackupStatus.backedUp =>
+        'Backed up to Firebase · ${controller.user?.email ?? 'account'}',
+      RecoveryKeyBackupStatus.notBackedUp => 'Not backed up · Tap to back up',
+      RecoveryKeyBackupStatus.emailMismatch =>
+        'A backup exists for a different email',
+      RecoveryKeyBackupStatus.unavailable =>
+        'Could not check Firebase · Tap to retry',
+    };
     return Scaffold(
       appBar: AppBar(title: const Text('Settings')),
       body: ListView(
@@ -2849,11 +3940,57 @@ class _SettingsScreenState extends ConsumerState<_SettingsScreen> {
                 ),
                 ListTile(
                   leading: Icon(
+                    Icons.developer_mode_outlined,
+                    color: Theme.of(context).colorScheme.secondary,
+                  ),
+                  title: const Text('Firebase diagnostics'),
+                  subtitle: Text(
+                    controller.firebaseDiagnostic != null
+                        ? 'Latest error captured · Tap to view or copy'
+                        : controller.syncError != null
+                        ? controller.syncError!
+                        : 'No Firebase error recorded this session',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: _showFirebaseDiagnostics,
+                ),
+                Divider(
+                  height: 1,
+                  indent: 18,
+                  endIndent: 18,
+                  color: Theme.of(context).colorScheme.outlineVariant
+                      .withValues(alpha: .55),
+                ),
+                ListTile(
+                  leading: Icon(
                     Icons.enhanced_encryption_outlined,
                     color: Theme.of(context).colorScheme.secondary,
                   ),
                   title: Text('Encrypted vault'),
                   subtitle: Text('Protected locally and in Firebase'),
+                ),
+                Divider(
+                  height: 1,
+                  indent: 18,
+                  endIndent: 18,
+                  color: Theme.of(context).colorScheme.outlineVariant
+                      .withValues(alpha: .55),
+                ),
+                ListTile(
+                  leading: Icon(
+                    Icons.add_to_drive_outlined,
+                    color: Theme.of(context).colorScheme.secondary,
+                  ),
+                  title: const Text('Google Drive account'),
+                  subtitle: Text(
+                    'Must match ${controller.user?.email ?? 'your One Key account'}',
+                  ),
+                  trailing: TextButton(
+                    onPressed: _connectDrive,
+                    child: const Text('Connect'),
+                  ),
                 ),
               ],
             ),
@@ -2947,6 +4084,180 @@ class _SettingsScreenState extends ConsumerState<_SettingsScreen> {
                   ),
           ),
           const SizedBox(height: 24),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  'FILES IN GOOGLE DRIVE',
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    letterSpacing: 1.8,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              Text(
+                controller.pendingDriveUploadCount == 0 &&
+                        controller.pendingDriveDeletionCount == 0
+                    ? 'All linked'
+                    : '${controller.pendingDriveUploadCount} upload · ${controller.pendingDriveDeletionCount} cleanup',
+                style: TextStyle(
+                  color:
+                      controller.pendingDriveUploadCount == 0 &&
+                          controller.pendingDriveDeletionCount == 0
+                      ? Theme.of(context).colorScheme.secondary
+                      : Theme.of(context).colorScheme.tertiary,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 9),
+          Container(
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.surface,
+              borderRadius: BorderRadius.circular(18),
+            ),
+            child:
+                controller.pendingDriveAttachments.isEmpty &&
+                    controller.pendingDriveDeletionCount == 0
+                ? const ListTile(
+                    leading: Icon(Icons.cloud_done_outlined),
+                    title: Text('Drive folder is up to date'),
+                    subtitle: Text(
+                      'One Key keeps files linked to saved details.',
+                    ),
+                  )
+                : Column(
+                    children: <Widget>[
+                      for (
+                        var index = 0;
+                        index < controller.pendingDriveAttachments.length;
+                        index++
+                      )
+                        Builder(
+                          builder: (context) {
+                            final item =
+                                controller.pendingDriveAttachments[index];
+                            final progress = controller.driveProgress[item.id];
+                            final error = controller.driveErrors[item.id];
+                            return Column(
+                              children: <Widget>[
+                                if (index > 0)
+                                  Divider(
+                                    height: 1,
+                                    indent: 18,
+                                    endIndent: 18,
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .outlineVariant
+                                        .withValues(alpha: .55),
+                                  ),
+                                ListTile(
+                                  leading: Icon(
+                                    item.attachment.mimeType.startsWith(
+                                          'image/',
+                                        )
+                                        ? Icons.image_outlined
+                                        : Icons.description_outlined,
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .secondary,
+                                  ),
+                                  title: Text(
+                                    item.attachment.fileName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  subtitle: Text(
+                                    error ??
+                                        '${item.recordTitle} · ${item.label} · ${progress == null ? 'waiting' : '${(progress * 100).round()}%'}',
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  trailing: progress == null
+                                      ? const Icon(Icons.schedule_rounded)
+                                      : Text('${(progress * 100).round()}%'),
+                                ),
+                                if (progress != null)
+                                  Padding(
+                                    padding: const EdgeInsets.fromLTRB(
+                                      18,
+                                      0,
+                                      18,
+                                      12,
+                                    ),
+                                    child: LinearProgressIndicator(
+                                      value: progress,
+                                    ),
+                                  ),
+                              ],
+                            );
+                          },
+                        ),
+                      if (controller.pendingDriveDeletionCount > 0)
+                        ListTile(
+                          leading: Icon(
+                            Icons.delete_outline_rounded,
+                            color: Theme.of(context).colorScheme.tertiary,
+                          ),
+                          title: Text(
+                            '${controller.pendingDriveDeletionCount} file${controller.pendingDriveDeletionCount == 1 ? '' : 's'} waiting to be removed',
+                          ),
+                          subtitle: const Text(
+                            'Use refresh to remove unlinked files from Drive.',
+                          ),
+                          trailing: IconButton(
+                            tooltip: 'Sync and clean Drive',
+                            onPressed: _syncDriveFiles,
+                            icon: const Icon(Icons.refresh_rounded),
+                          ),
+                        ),
+                      if (controller.pendingDriveUploadCount > 0)
+                        Padding(
+                          padding: const EdgeInsets.all(14),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: <Widget>[
+                              Text(
+                                'Attachment files are uploaded to your Google Drive without encryption.',
+                                style: TextStyle(
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant,
+                                  fontSize: 11,
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              FilledButton.icon(
+                                onPressed: controller.driveProgress.isEmpty
+                                    ? () => unawaited(
+                                        ref
+                                            .read(vaultProvider)
+                                            .uploadPendingDriveAttachments(),
+                                      )
+                                    : null,
+                                icon: const Icon(Icons.cloud_upload_outlined),
+                                label: const Text('Upload waiting files'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      if (controller.pendingDriveUploadCount == 0 &&
+                          controller.pendingDriveDeletionCount > 0)
+                        const Padding(
+                          padding: EdgeInsets.fromLTRB(14, 0, 14, 14),
+                          child: Text(
+                            'Linked local copies stay available while Drive cleanup is pending.',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                        ),
+                    ],
+                  ),
+          ),
+          const SizedBox(height: 24),
           Text(
             'APPEARANCE',
             style: TextStyle(
@@ -2997,26 +4308,52 @@ class _SettingsScreenState extends ConsumerState<_SettingsScreen> {
               color: Theme.of(context).colorScheme.surface,
               borderRadius: BorderRadius.circular(18),
             ),
-            child: ListTile(
-              leading: Icon(
-                Icons.password_rounded,
-                color: Theme.of(context).colorScheme.secondary,
-              ),
-              title: const Text('Change device password'),
-              subtitle: const Text('Protects credential details on this phone'),
-              trailing: const Icon(Icons.chevron_right_rounded),
-              onTap: () async {
-                final changed = await Navigator.of(context).push<bool>(
-                  MaterialPageRoute<bool>(
-                    builder: (_) => const _CredentialPasswordSettingsScreen(),
+            child: Column(
+              children: <Widget>[
+                ListTile(
+                  leading: Icon(
+                    Icons.key_outlined,
+                    color: Theme.of(context).colorScheme.secondary,
                   ),
-                );
-                if (changed == true && context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Device password updated.')),
-                  );
-                }
-              },
+                  title: const Text('Recovery key backup'),
+                  subtitle: Text(recoveryBackupSubtitle),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: _manageRecoveryKeyBackup,
+                ),
+                Divider(
+                  height: 1,
+                  indent: 18,
+                  endIndent: 18,
+                  color: Theme.of(context).colorScheme.outlineVariant
+                      .withValues(alpha: .55),
+                ),
+                ListTile(
+                  leading: Icon(
+                    Icons.password_rounded,
+                    color: Theme.of(context).colorScheme.secondary,
+                  ),
+                  title: const Text('Change device password'),
+                  subtitle: const Text(
+                    'Protects credential details on this phone',
+                  ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () async {
+                    final changed = await Navigator.of(context).push<bool>(
+                      MaterialPageRoute<bool>(
+                        builder: (_) =>
+                            const _CredentialPasswordSettingsScreen(),
+                      ),
+                    );
+                    if (changed == true && context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('Device password updated.'),
+                        ),
+                      );
+                    }
+                  },
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 26),
